@@ -109,6 +109,13 @@ override `CMAKE_C_COMPILER`/`CMAKE_CXX_COMPILER` for other versions. The SDK
 copies the Vulkan loader and MoltenVK next to the executable on macOS. Run with
 `scripts/play_1x_120fps.sh`.
 
+On macOS, MoltenVK reports `Metal does not support disabling primitive restart`
+for every strip pipeline that keeps Vulkan primitive restart disabled. The
+warning is harmless, so the app forwards the first occurrence, drops the rest,
+and logs `suppressed N repeated MoltenVK primitive-restart warnings` at shutdown
+(`src/log_filter.cpp`). Pass `--vulkan_log_debug_messages=false` to disable the
+SDK's Vulkan debug messenger entirely.
+
 To try the Vulkan renderer on Windows, configure the SDK with
 `-DREXGLUE_USE_VULKAN=ON` and run with `--gpu_backend=vulkan`.
 
@@ -173,6 +180,18 @@ non-empty textures as RGBA8 PNGs into `<dir>`, and logs a per-format summary at
 exit),
 `--ssx_native_edram_transfers` (default `true`; with `--ssx_renderer=native`, copies overlapping
 EDRAM tile ranges between aliased host color/depth render targets on first use),
+`--ssx_native_edram_transfer_opt=MASK` (default `-1` = `31`; with `--ssx_renderer=native`,
+init-only; reduces those EDRAM transfers, `0` restores the previous behaviour: `1` skips
+stencil-tested draws that cannot write anything (no color, no depth write, all stencil ops keep
+or a zero write mask), `2` syncs / claims only the tiles under a draw's scissor when it begins a
+pass on a target that needs a transfer, and only the source tiles a resolve actually copies,
+`4` records one transfer per source surface with the render area limited to its dirty
+rectangles (`LOAD_OP_DONT_CARE` when they cover the whole image), `8` skips color
+format-reinterpretation transfers (same EDRAM base, e.g. `k_8_8_8_8` <-> `k_2_10_10_10_FLOAT`)
+into the tiles the pass's first draw overwrites (viewport and scissor cover them, no blending,
+all channels, no alpha test / kill, no depth or stencil test), `16` also when that draw is depth
+or stencil tested (the game covers the rejected pixels later in the pass), `256` debug: fills the
+tiles skipped by `8` / `16` with magenta so any pixel the game does not overwrite shows up),
 `--ssx_native_texture_watch` (default `true`; with `--ssx_renderer=native`, detects
 CPU writes into cached textures via physical-memory write watches; `false` rehashes
 every cached texture's guest memory each frame, which is slow),

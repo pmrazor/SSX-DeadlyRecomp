@@ -18,6 +18,16 @@ REXCVAR_DEFINE_BOOL(
     ssx_native_edram_transfers, true, "SSX",
     "Native renderer: copy overlapping EDRAM tile contents between aliased host render targets "
     "(false logs warnings only).");
+REXCVAR_DEFINE_INT32(
+    ssx_native_edram_transfer_opt, -1, "SSX",
+    "Native renderer: EDRAM alias transfer reductions (bit mask, init-only; -1 = default 31, "
+    "0 = previous behaviour): 1 skip stencil-tested draws that cannot write anything, 2 sync "
+    "/ claim only the tiles under the draw's scissor when a pass begins on a target needing a "
+    "transfer, 4 one transfer per source with its render area limited to the dirty rectangles "
+    "(LOAD_OP_DONT_CARE when they cover the image), 8 skip color format reinterpretation "
+    "transfers into tiles the pass's first draw overwrites (no blend / depth / stencil / alpha "
+    "test / kill), 16 also when that draw is depth or stencil tested, 256 debug: fill the "
+    "tiles skipped by 8 / 16 with magenta.");
 
 namespace ssx::native {
 
@@ -286,6 +296,22 @@ bool RenderTargetManager::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan
   alias_transfers_ = 0;
   alias_unhandled_warnings_ = 0;
   alias_clear_overwrites_ = 0;
+  transfer_tiles_ = 0;
+  scissor_limited_syncs_ = 0;
+  overwrite_skipped_tiles_ = 0;
+  {
+    const int32_t opt = REXCVAR_GET(ssx_native_edram_transfer_opt);
+    opt_ = opt < 0 ? uint32_t(kEdramOptDefault) : uint32_t(opt);
+    REXLOG_INFO("RenderTargetManager: EDRAM transfer opt mask {} (no-effect stencil draws {}, "
+                "scissor sync {}, batched transfers {}, overwritten reinterpret skip {}{}{})",
+                opt_, (opt_ & kEdramOptSkipNoEffectStencilDraws) ? "on" : "off",
+                (opt_ & kEdramOptScissorSync) ? "on" : "off",
+                (opt_ & kEdramOptBatchedTransfers) ? "on" : "off",
+                (opt_ & kEdramOptSkipOverwrittenReinterpret) ? "on" : "off",
+                (opt_ & kEdramOptSkipOverwrittenReinterpretTested) ? " incl. depth/stencil tested"
+                                                                    : "",
+                (opt_ & kEdramOptPoisonSkipped) ? ", POISON skipped tiles" : "");
+  }
   if (!vulkan_device_) {
     return false;
   }
@@ -764,6 +790,39 @@ bool RenderTargetManager::NeedsSync(const RenderTarget& rt) const noexcept {
   return false;
 }
 
+bool RenderTargetManager::NeedsSyncRect(const RenderTarget& rt,
+                                        const GuestRect2D& rect) const noexcept {
+  if (rt.no_sync_seq == write_seq_counter_) {
+    return false;
+  }
+  if (rt.no_sync_rect_seq == write_seq_counter_ && GuestRectContains(rt.no_sync_rect, rect)) {
+    return false;
+  }
+  uint32_t tx1 = 0, ty1 = 0, tx2 = 0, ty2 = 0;
+  if (!ComputeRectTileBounds(rt, rect.x1, rect.y1, rect.x2, rect.y2, tx1, ty1, tx2, ty2)) {
+    return false;
+  }
+  const uint32_t base = rt.edram_layout.base_tiles;
+  const uint32_t pitch = rt.edram_layout.pitch_tiles;
+  const uint32_t count = rt.edram_layout.tile_count;
+  for (uint32_t ty = ty1; ty < ty2; ++ty) {
+    for (uint32_t tx = tx1; tx < tx2; ++tx) {
+      const uint32_t local_t = ty * pitch + tx;
+      if (local_t >= count) {
+        break;
+      }
+      const uint32_t t = (base + local_t) & kTileMask;
+      const EdramTileOwner& owner = edram_tiles_[t];
+      if (owner.writer && owner.writer != &rt && owner.write_seq > rt.synced_tile_seq[t]) {
+        return true;
+      }
+    }
+  }
+  rt.no_sync_rect_seq = write_seq_counter_;
+  rt.no_sync_rect = rect;
+  return false;
+}
+
 bool RenderTargetManager::HasDirtyStencilInRange(const RenderTarget& dst) const noexcept {
   const uint32_t base = dst.edram_layout.base_tiles;
   const uint32_t count = dst.edram_layout.tile_count;
@@ -804,33 +863,71 @@ bool RenderTargetManager::NeedsPartialClearSync(const RenderTarget& rt, int32_t 
 bool RenderTargetManager::ExecuteTransfer(RenderTarget& src, RenderTarget& dst,
                                           uint32_t local_start, uint32_t local_end,
                                           VkCommandBuffer cmd, VkDescriptorPool transient_pool) {
-  const auto& dfn = vulkan_device_->functions();
-  const VkDevice device = vulkan_device_->device();
-
   GuestRect2D guest_rects[3];
   const uint32_t rect_count = GetTileRangeGuestRects(dst.edram_layout, dst.guest_width,
                                                      dst.guest_height, local_start, local_end,
                                                      guest_rects);
+  return ExecuteTransferRects(src, dst, guest_rects, rect_count, local_end - local_start, cmd,
+                              transient_pool);
+}
+
+bool RenderTargetManager::ExecuteTransferRects(RenderTarget& src, RenderTarget& dst,
+                                               const GuestRect2D* guest_rects,
+                                               uint32_t rect_count, uint32_t tile_count,
+                                               VkCommandBuffer cmd,
+                                               VkDescriptorPool transient_pool) {
+  const auto& dfn = vulkan_device_->functions();
+  const VkDevice device = vulkan_device_->device();
+
   if (rect_count == 0) {
     return true;
   }
 
-  std::array<HostRect2D, 3> host_rects{};
-  uint32_t host_rect_count = 0;
+  std::vector<HostRect2D>& host_rects = transfer_host_rects_;
+  host_rects.clear();
+  uint32_t area_x1 = UINT32_MAX, area_y1 = UINT32_MAX, area_x2 = 0, area_y2 = 0;
+  uint64_t covered_pixels = 0;
   for (uint32_t i = 0; i < rect_count; ++i) {
     const HostRect2D hr = ScaleGuestRectToRenderTarget(dst, guest_rects[i].x1, guest_rects[i].y1,
                                                        guest_rects[i].x2, guest_rects[i].y2);
     if (hr.width > 0 && hr.height > 0) {
-      host_rects[host_rect_count++] = hr;
+      host_rects.push_back(hr);
+      area_x1 = std::min(area_x1, uint32_t(hr.x));
+      area_y1 = std::min(area_y1, uint32_t(hr.y));
+      area_x2 = std::max(area_x2, uint32_t(hr.x) + hr.width);
+      area_y2 = std::max(area_y2, uint32_t(hr.y) + hr.height);
+      covered_pixels += uint64_t(hr.width) * hr.height;
     }
   }
+  const uint32_t host_rect_count = uint32_t(host_rects.size());
   if (host_rect_count == 0) {
     return true;
   }
+  transfer_tiles_ += tile_count;
+  if (log_frame_ != UINT64_MAX) {
+    REXLOG_INFO("xfer f{} {} -> {} tiles={} rects={} area=({},{})-({},{}) host {}x{}", log_frame_,
+                FormatSurfaceDesc(src.key, src.edram_layout),
+                FormatSurfaceDesc(dst.key, dst.edram_layout), tile_count, host_rect_count,
+                area_x1, area_y1, area_x2, area_y2, dst.width, dst.height);
+  }
+  const bool batched = (opt_ & kEdramOptBatchedTransfers) != 0;
+  // The rectangles never overlap (distinct tiles), so equal area means full coverage.
+  const bool covers_image = batched && area_x1 == 0 && area_y1 == 0 && area_x2 >= dst.width &&
+                            area_y2 >= dst.height &&
+                            covered_pixels >= uint64_t(dst.width) * dst.height;
 
   // EDRAM alias transfer (copy-image fast path or the transfer-draw render
   // pass). The caller has already ended any draw pass.
-  GpuTimerScope gpu_scope(cmd, GpuCategory::kTransfer, "edram");
+  std::string gpu_label;
+  if (GpuTiming().enabled()) {
+    // e.g. "k_8_8_8_8>k_2_10_10_10_FLOAT 720t", "ds kD24FS8>kD24FS8/4x 720t".
+    gpu_label = fmt::format("{}{}{}>{}{} {}t", dst.key.is_depth ? "ds " : "",
+                            FormatNameForKey(src.key),
+                            src.samples != VK_SAMPLE_COUNT_1_BIT ? "/4x" : "",
+                            FormatNameForKey(dst.key),
+                            dst.samples != VK_SAMPLE_COUNT_1_BIT ? "/4x" : "", tile_count);
+  }
+  GpuTimerScope gpu_scope(cmd, GpuCategory::kTransfer, std::move(gpu_label));
 
   // Fast path: 1x -> 1x same-base same-VkFormat color copy with identical guest/host scale.
   if (!src.key.is_depth && !dst.key.is_depth && src.samples == VK_SAMPLE_COUNT_1_BIT &&
@@ -848,7 +945,7 @@ bool RenderTargetManager::ExecuteTransfer(RenderTarget& src, RenderTarget& dst,
     if (in_src_bounds) {
       TransitionLayout(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, cmd);
       TransitionLayout(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, cmd);
-      std::array<VkImageCopy, 3> copies{};
+      std::vector<VkImageCopy> copies(host_rect_count);
       for (uint32_t i = 0; i < host_rect_count; ++i) {
         const HostRect2D& r = host_rects[i];
         copies[i].srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -941,19 +1038,29 @@ bool RenderTargetManager::ExecuteTransfer(RenderTarget& src, RenderTarget& dst,
   color_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
   color_att.imageView = dst.view;
   color_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-  color_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+  // Every pixel / sample of the rectangles is written (the depth transfer also replaces
+  // stencil), so a transfer covering the whole image does not need the old contents.
+  const VkAttachmentLoadOp load_op =
+      covers_image ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD;
+  color_att.loadOp = load_op;
   color_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 
   VkRenderingAttachmentInfo ds_att{};
   ds_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
   ds_att.imageView = dst.view;
   ds_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-  ds_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+  ds_att.loadOp = load_op;
   ds_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 
   VkRenderingInfo render_info{};
   render_info.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
   render_info.renderArea = {{0, 0}, {dst.width, dst.height}};
+  if (batched) {
+    // Only the transferred rectangles: a tile-based GPU loads / stores just this area.
+    const uint32_t x2 = std::min(area_x2, dst.width);
+    const uint32_t y2 = std::min(area_y2, dst.height);
+    render_info.renderArea = {{int32_t(area_x1), int32_t(area_y1)}, {x2 - area_x1, y2 - area_y1}};
+  }
   render_info.layerCount = 1;
   if (dst.key.is_depth) {
     render_info.pDepthAttachment = &ds_att;
@@ -1033,6 +1140,14 @@ bool RenderTargetManager::ExecuteTransfer(RenderTarget& src, RenderTarget& dst,
 void RenderTargetManager::SyncLocalRange(RenderTarget& dst, uint32_t local_start,
                                          uint32_t local_end, AliasOp op, VkCommandBuffer cmd,
                                          VkDescriptorPool transient_pool) {
+  const uint32_t pitch = dst.edram_layout.pitch_tiles;
+  if ((opt_ & kEdramOptBatchedTransfers) && pitch && local_start % pitch == 0u &&
+      (local_end % pitch == 0u || local_end >= dst.edram_layout.tile_count)) {
+    // Whole tile rows (the full surface or a resolve's row span).
+    SyncTileRect(dst, 0u, local_start / pitch, pitch, (local_end + pitch - 1u) / pitch, op, cmd,
+                 transient_pool);
+    return;
+  }
   const uint32_t base = dst.edram_layout.base_tiles;
   const uint32_t clamped_end = std::min(local_end, dst.edram_layout.tile_count);
   uint32_t cur = local_start;
@@ -1071,6 +1186,104 @@ void RenderTargetManager::SyncLocalRange(RenderTarget& dst, uint32_t local_start
   }
 }
 
+void RenderTargetManager::SyncTileRect(RenderTarget& dst, uint32_t tx1, uint32_t ty1,
+                                       uint32_t tx2, uint32_t ty2, AliasOp op,
+                                       VkCommandBuffer cmd, VkDescriptorPool transient_pool) {
+  const EdramSurfaceLayout& layout = dst.edram_layout;
+  const uint32_t base = layout.base_tiles;
+  const uint32_t pitch = layout.pitch_tiles;
+  const uint32_t count = layout.tile_count;
+  tx2 = std::min(tx2, pitch);
+  ty2 = std::min(ty2, layout.tile_rows);
+  if (!pitch || tx1 >= tx2 || ty1 >= ty2) {
+    return;
+  }
+  // Collect dirty runs row by row (a run = consecutive tiles of one row with one writer).
+  std::vector<DirtyRun>& runs = dirty_runs_;
+  runs.clear();
+  for (uint32_t ty = ty1; ty < ty2; ++ty) {
+    uint32_t tx = tx1;
+    while (tx < tx2) {
+      const uint32_t local_t = ty * pitch + tx;
+      if (local_t >= count) {
+        break;
+      }
+      const uint32_t g = (base + local_t) & kTileMask;
+      const EdramTileOwner& owner = edram_tiles_[g];
+      if (!owner.writer || owner.writer == &dst || owner.write_seq <= dst.synced_tile_seq[g]) {
+        ++tx;
+        continue;
+      }
+      RenderTarget* src = owner.writer;
+      uint32_t run_end = tx + 1u;
+      while (run_end < tx2 && ty * pitch + run_end < count) {
+        const EdramTileOwner& own = edram_tiles_[(base + ty * pitch + run_end) & kTileMask];
+        if (own.writer != src ||
+            own.write_seq <= dst.synced_tile_seq[(base + ty * pitch + run_end) & kTileMask]) {
+          break;
+        }
+        ++run_end;
+      }
+      runs.push_back({src, ty, tx, run_end});
+      tx = run_end;
+    }
+  }
+  if (runs.empty()) {
+    return;
+  }
+  const bool transfers_enabled = REXCVAR_GET(ssx_native_edram_transfers);
+  // One transfer per source; runs of the same source are disjoint, and different sources
+  // write disjoint destination tiles, so the order between sources does not matter.
+  for (size_t first = 0; first < runs.size(); ++first) {
+    RenderTarget* src = runs[first].src;
+    if (!src) {
+      continue;  // already handled with an earlier source
+    }
+    uint32_t tiles = 0;
+    std::vector<GuestRect2D>& rects = transfer_rects_;
+    rects.clear();
+    const uint32_t tw = layout.tile_width_guest_px;
+    const uint32_t th = layout.tile_height_guest_px;
+    // Merge each run with the previous rectangle when it continues it vertically.
+    uint32_t prev_tx1 = UINT32_MAX, prev_tx2 = UINT32_MAX, prev_ty = UINT32_MAX;
+    for (size_t i = first; i < runs.size(); ++i) {
+      DirtyRun& run = runs[i];
+      if (run.src != src) {
+        continue;
+      }
+      tiles += run.tx2 - run.tx1;
+      for (uint32_t tx = run.tx1; tx < run.tx2; ++tx) {
+        const uint32_t g = (base + run.ty * pitch + tx) & kTileMask;
+        dst.synced_tile_seq[g] = edram_tiles_[g].write_seq;
+      }
+      const int32_t x1 = std::min(int32_t(run.tx1 * tw), int32_t(dst.guest_width));
+      const int32_t x2 = std::min(int32_t(run.tx2 * tw), int32_t(dst.guest_width));
+      const int32_t y1 = std::min(int32_t(run.ty * th), int32_t(dst.guest_height));
+      const int32_t y2 = std::min(int32_t((run.ty + 1u) * th), int32_t(dst.guest_height));
+      if (x2 > x1 && y2 > y1) {
+        if (!rects.empty() && prev_tx1 == run.tx1 && prev_tx2 == run.tx2 &&
+            prev_ty + 1u == run.ty) {
+          rects.back().y2 = y2;
+        } else {
+          rects.push_back({x1, y1, x2, y2});
+        }
+        prev_tx1 = run.tx1;
+        prev_tx2 = run.tx2;
+        prev_ty = run.ty;
+      }
+      run.src = nullptr;
+    }
+    const AliasCategory cat =
+        ClassifyAlias(src->key, src->edram_layout, dst.key, dst.edram_layout);
+    const bool handled = IsAliasCategoryHandled(cat);
+    RecordAliasObservation(*src, dst, cat, handled, op, tiles);
+    if (handled && transfers_enabled && !rects.empty()) {
+      ExecuteTransferRects(*src, dst, rects.data(), uint32_t(rects.size()), tiles, cmd,
+                           transient_pool);
+    }
+  }
+}
+
 void RenderTargetManager::SyncGuestRect(RenderTarget& dst, int32_t gx1, int32_t gy1, int32_t gx2,
                                         int32_t gy2, AliasOp op, VkCommandBuffer cmd,
                                         VkDescriptorPool transient_pool) {
@@ -1079,6 +1292,10 @@ void RenderTargetManager::SyncGuestRect(RenderTarget& dst, int32_t gx1, int32_t 
     return;
   }
   const uint32_t pitch = dst.edram_layout.pitch_tiles;
+  if (opt_ & kEdramOptBatchedTransfers) {
+    SyncTileRect(dst, tx1, ty1, tx2, ty2, op, cmd, transient_pool);
+    return;
+  }
   if (tx1 == 0u && tx2 == pitch) {
     SyncLocalRange(dst, ty1 * pitch, ty2 * pitch, op, cmd, transient_pool);
     return;
@@ -1090,7 +1307,9 @@ void RenderTargetManager::SyncGuestRect(RenderTarget& dst, int32_t gx1, int32_t 
 
 void RenderTargetManager::PrepareForRender(RenderTarget& rt, bool will_write, bool writes_stencil,
                                            AliasOp op, VkCommandBuffer cmd,
-                                           VkDescriptorPool transient_pool) {
+                                           VkDescriptorPool transient_pool,
+                                           const GuestRect2D* rect,
+                                           const GuestRect2D* overwrite_rect) {
   if (will_write && rt.edram_layout.clipped_to_edram && !rt.clipped_write_warned) {
     rt.clipped_write_warned = true;
     REXLOG_INFO(
@@ -1098,6 +1317,17 @@ void RenderTargetManager::PrepareForRender(RenderTarget& rt, bool will_write, bo
         "{} wrapped tiles past the end of EDRAM are not tracked",
         FormatSurfaceDesc(rt.key, rt.edram_layout),
         rt.edram_layout.declared_tile_count - rt.edram_layout.tile_count);
+  }
+  if (overwrite_rect && !rt.key.is_depth) {
+    SkipOverwrittenTiles(rt, *overwrite_rect, cmd);
+  }
+  if (rect) {
+    ++scissor_limited_syncs_;
+    SyncGuestRect(rt, rect->x1, rect->y1, rect->x2, rect->y2, op, cmd, transient_pool);
+    if (will_write) {
+      MarkTilesWritten(rt, writes_stencil, rect);
+    }
+    return;
   }
   if (rt.edram_layout.tile_count > 0u) {
     SyncLocalRange(rt, 0u, rt.edram_layout.tile_count, op, cmd, transient_pool);
@@ -1107,7 +1337,161 @@ void RenderTargetManager::PrepareForRender(RenderTarget& rt, bool will_write, bo
   }
 }
 
-void RenderTargetManager::MarkTilesWritten(RenderTarget& rt, bool writes_stencil) {
+void RenderTargetManager::SkipOverwrittenTiles(RenderTarget& rt,
+                                               const GuestRect2D& overwrite_rect,
+                                               VkCommandBuffer cmd) {
+  const EdramSurfaceLayout& layout = rt.edram_layout;
+  const uint32_t tw = layout.tile_width_guest_px;
+  const uint32_t th = layout.tile_height_guest_px;
+  if (!tw || !th || !layout.pitch_tiles) {
+    return;
+  }
+  const int32_t x1 = std::max(overwrite_rect.x1, 0);
+  const int32_t y1 = std::max(overwrite_rect.y1, 0);
+  const int32_t x2 = std::min(overwrite_rect.x2, int32_t(rt.guest_width));
+  const int32_t y2 = std::min(overwrite_rect.y2, int32_t(rt.guest_height));
+  if (x2 <= x1 || y2 <= y1) {
+    return;
+  }
+  // Only tiles entirely inside the rectangle (and inside the surface).
+  const uint32_t tx1 = (uint32_t(x1) + tw - 1u) / tw;
+  const uint32_t ty1 = (uint32_t(y1) + th - 1u) / th;
+  const uint32_t tx2 = std::min(uint32_t(x2) / tw, layout.pitch_tiles);
+  const uint32_t ty2 = std::min(uint32_t(y2) / th, layout.tile_rows);
+  if (tx1 >= tx2 || ty1 >= ty2) {
+    return;
+  }
+  const bool poison = (opt_ & kEdramOptPoisonSkipped) != 0;
+  std::vector<GuestRect2D>& poison_rects = transfer_rects_;
+  poison_rects.clear();
+  const uint32_t base = layout.base_tiles;
+  const uint32_t pitch = layout.pitch_tiles;
+  const uint32_t count = layout.tile_count;
+  RenderTarget* last_writer = nullptr;
+  bool last_reinterpret = false;
+  for (uint32_t ty = ty1; ty < ty2; ++ty) {
+    for (uint32_t tx = tx1; tx < tx2; ++tx) {
+      const uint32_t local_t = ty * pitch + tx;
+      if (local_t >= count) {
+        break;
+      }
+      const uint32_t g = (base + local_t) & kTileMask;
+      const EdramTileOwner owner = edram_tiles_[g];
+      if (!owner.writer || owner.writer == &rt || owner.write_seq <= rt.synced_tile_seq[g]) {
+        continue;
+      }
+      if (owner.writer != last_writer) {
+        last_writer = owner.writer;
+        last_reinterpret = ClassifyAlias(owner.writer->key, owner.writer->edram_layout, rt.key,
+                                         layout) == AliasCategory::kSameLayoutColorFormat;
+        if (last_reinterpret) {
+          AliasPairStats& stats = alias_pairs_[AliasPairKey{owner.writer->key, rt.key}];
+          if (stats.count == 0 && stats.overwrite_skips == 0) {
+            stats.category = AliasCategory::kSameLayoutColorFormat;
+            stats.handled = true;
+            stats.first_op = AliasOp::kDrawPossibleOverwrite;
+          }
+          if (stats.overwrite_skips++ == 0) {
+            REXLOG_INFO("RenderTargetManager: EDRAM alias [{}] transfer skipped, the destination "
+                        "draw overwrites the tiles: {} -> {}",
+                        AliasCategoryName(AliasCategory::kSameLayoutColorFormat),
+                        FormatSurfaceDesc(owner.writer->key, owner.writer->edram_layout),
+                        FormatSurfaceDesc(rt.key, layout));
+          }
+        }
+      }
+      if (!last_reinterpret) {
+        continue;
+      }
+      rt.synced_tile_seq[g] = owner.write_seq;
+      ++overwrite_skipped_tiles_;
+      ++alias_pairs_[AliasPairKey{owner.writer->key, rt.key}].overwrite_skipped_tiles;
+      if (poison) {
+        const int32_t px1 = int32_t(tx * tw);
+        const int32_t py1 = int32_t(ty * th);
+        if (!poison_rects.empty() && poison_rects.back().y1 == py1 &&
+            poison_rects.back().x2 == px1) {
+          poison_rects.back().x2 = px1 + int32_t(tw);
+        } else {
+          poison_rects.push_back({px1, py1, px1 + int32_t(tw), py1 + int32_t(th)});
+        }
+      }
+    }
+  }
+  if (poison && !poison_rects.empty()) {
+    PoisonRects(rt, poison_rects, cmd);
+  }
+}
+
+void RenderTargetManager::PoisonRects(RenderTarget& rt, const std::vector<GuestRect2D>& rects,
+                                      VkCommandBuffer cmd) {
+  const auto& dfn = vulkan_device_->functions();
+  std::vector<VkClearRect> clear_rects;
+  clear_rects.reserve(rects.size());
+  for (const GuestRect2D& r : rects) {
+    const HostRect2D hr = ScaleGuestRectToRenderTarget(rt, r.x1, r.y1, r.x2, r.y2);
+    if (hr.width && hr.height) {
+      clear_rects.push_back({{{hr.x, hr.y}, {hr.width, hr.height}}, 0, 1});
+    }
+  }
+  if (clear_rects.empty()) {
+    return;
+  }
+  TransitionToAttachment(rt, cmd);
+  VkRenderingAttachmentInfo color_att{};
+  color_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+  color_att.imageView = rt.view;
+  color_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  color_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+  color_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+  VkRenderingInfo info{};
+  info.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+  info.renderArea = {{0, 0}, {rt.width, rt.height}};
+  info.layerCount = 1;
+  info.colorAttachmentCount = 1;
+  info.pColorAttachments = &color_att;
+  dfn.vkCmdBeginRendering(cmd, &info);
+  VkClearAttachment clear{};
+  clear.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+  clear.colorAttachment = 0;
+  // Bright magenta (also after tonemapping a float target).
+  clear.clearValue.color.float32[0] = 16.0f;
+  clear.clearValue.color.float32[1] = 0.0f;
+  clear.clearValue.color.float32[2] = 16.0f;
+  clear.clearValue.color.float32[3] = 1.0f;
+  dfn.vkCmdClearAttachments(cmd, 1, &clear, uint32_t(clear_rects.size()), clear_rects.data());
+  dfn.vkCmdEndRendering(cmd);
+  InsertAttachmentWriteBarrier(rt, cmd);
+}
+
+void RenderTargetManager::MarkTilesWritten(RenderTarget& rt, bool writes_stencil,
+                                           const GuestRect2D* rect) {
+  if (rect) {
+    uint32_t tx1 = 0, ty1 = 0, tx2 = 0, ty2 = 0;
+    if (!ComputeRectTileBounds(rt, rect->x1, rect->y1, rect->x2, rect->y2, tx1, ty1, tx2, ty2)) {
+      return;
+    }
+    const uint64_t seq = ++write_seq_counter_;
+    rt.write_seq = seq;
+    if (writes_stencil) {
+      rt.stencil_ever_written = true;
+    }
+    const uint32_t base = rt.edram_layout.base_tiles;
+    const uint32_t pitch = rt.edram_layout.pitch_tiles;
+    const uint32_t count = rt.edram_layout.tile_count;
+    for (uint32_t ty = ty1; ty < ty2; ++ty) {
+      for (uint32_t tx = tx1; tx < tx2; ++tx) {
+        const uint32_t local_t = ty * pitch + tx;
+        if (local_t >= count) {
+          break;
+        }
+        const uint32_t t = (base + local_t) & kTileMask;
+        edram_tiles_[t] = {&rt, seq};
+        rt.synced_tile_seq[t] = seq;
+      }
+    }
+    return;
+  }
   const uint64_t seq = ++write_seq_counter_;
   rt.write_seq = seq;
   if (writes_stencil) {
@@ -1304,8 +1688,10 @@ void RenderTargetManager::LogSummary() const {
 
 void RenderTargetManager::LogAliasSummary() const {
   REXLOG_INFO(
-      "  edram alias transfers={} unhandled_warnings={} clear_overwrites={} distinct_pairs={}",
-      alias_transfers_, alias_unhandled_warnings_, alias_clear_overwrites_, alias_pairs_.size());
+      "  edram alias transfers={} tiles={} unhandled_warnings={} clear_overwrites={} "
+      "overwrite_skipped_tiles={} scissor_limited_syncs={} distinct_pairs={}",
+      alias_transfers_, transfer_tiles_, alias_unhandled_warnings_, alias_clear_overwrites_,
+      overwrite_skipped_tiles_, scissor_limited_syncs_, alias_pairs_.size());
   if (alias_pairs_.empty()) {
     return;
   }
@@ -1320,10 +1706,13 @@ void RenderTargetManager::LogAliasSummary() const {
   for (const auto& [k, s] : sorted) {
     const EdramSurfaceLayout src_l = ComputeEdramLayout(k.src);
     const EdramSurfaceLayout dst_l = ComputeEdramLayout(k.dst);
-    REXLOG_INFO("    [{}x] {} {} ({}, {}t): {} -> {}", s.count,
+    REXLOG_INFO("    [{}x] {} {} ({}, {}t){}: {} -> {}", s.count,
                 s.handled ? "HANDLED" : "UNHANDLED", AliasCategoryName(s.category),
-                AliasOpName(s.first_op), s.overlap_tiles, FormatSurfaceDesc(k.src, src_l),
-                FormatSurfaceDesc(k.dst, dst_l));
+                AliasOpName(s.first_op), s.overlap_tiles,
+                s.overwrite_skips ? fmt::format(" overwrite-skipped {}x ({} tiles)",
+                                                s.overwrite_skips, s.overwrite_skipped_tiles)
+                                  : std::string(),
+                FormatSurfaceDesc(k.src, src_l), FormatSurfaceDesc(k.dst, dst_l));
   }
 }
 

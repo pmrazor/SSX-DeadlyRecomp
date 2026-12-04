@@ -12,6 +12,7 @@
 #include "auto_driver.h"
 #include "d3d_trace.h"
 #include "fps_overlay.h"
+#include "log_filter.h"
 #include "native_renderer/d3d_hooks.h"
 #include "native_renderer/native_graphics_system.h"
 #include "native_renderer/native_renderer.h"
@@ -39,12 +40,16 @@ class SsxApp : public rex::ReXApp {
 
   void OnPostSetup() override {
     ssx::native::InitHooksMode();
+    ssx::InstallGpuLogFilter();
     ssx::D3dTraceInit();
     auto_runner_.AttachInput(runtime());
     auto_runner_.SetBeforeCloseCallback([]() {
       if (ssx::native::IsEnabled()) {
         ssx::native::NativeRenderer::Get().FlushForExit();
       }
+      // AutoRunner closes with Window::RequestClose(), which skips
+      // OnWindowCloseRequested(), so log the filter summary here too.
+      ssx::LogGpuLogFilterSummary();
     });
   }
 
@@ -83,6 +88,7 @@ class SsxApp : public rex::ReXApp {
       ssx::native::ShaderManager::Get().LogPatchTestSummary();
     }
     ssx::D3dTraceShutdown();
+    ssx::LogGpuLogFilterSummary();
   }
 
   ssx::AutoRunner auto_runner_;

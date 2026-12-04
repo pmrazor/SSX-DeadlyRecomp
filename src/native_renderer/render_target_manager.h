@@ -15,6 +15,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include <rex/cvar.h>
 #include <rex/graphics/xenos.h>
@@ -22,8 +23,37 @@
 #include <rex/ui/vulkan/device.h>
 
 REXCVAR_DECLARE(bool, ssx_native_edram_transfers);
+REXCVAR_DECLARE(int32_t, ssx_native_edram_transfer_opt);
 
 namespace ssx::native {
+
+// --ssx_native_edram_transfer_opt bits (read at initialization).
+enum EdramTransferOpt : uint32_t {
+  // Skip draws with the stencil test on that cannot change anything (no color, no depth
+  // write, stencil ops / write masks that keep every value, no visibility query).
+  kEdramOptSkipNoEffectStencilDraws = 1u << 0,
+  // Sync / claim only the tiles under the draw's scissor when a pass begins on a target
+  // that needs an EDRAM transfer.
+  kEdramOptScissorSync = 1u << 1,
+  // One transfer per source with all its dirty rectangles, render area limited to their
+  // bounds, LOAD_OP_DONT_CARE when they cover the whole image.
+  kEdramOptBatchedTransfers = 1u << 2,
+  // Skip same-layout color format reinterpretation transfers (e.g. k_8_8_8_8 <->
+  // k_2_10_10_10_FLOAT at the same EDRAM base) for the tiles that the pass's first draw
+  // overwrites: viewport and scissor cover the tile, no blending, all channels written, no
+  // alpha test / alpha to coverage / pixel kill, and no depth or stencil test.
+  kEdramOptSkipOverwrittenReinterpret = 1u << 3,
+  // As above, but also when the first draw is depth or stencil tested (the guest relies on
+  // later draws of the pass covering the pixels the test rejects; the other format's bits
+  // would be garbage anyway).
+  kEdramOptSkipOverwrittenReinterpretTested = 1u << 4,
+  // Debug: fill the tiles skipped by the two bits above with magenta instead, so any pixel
+  // the guest does not overwrite shows up in screenshots.
+  kEdramOptPoisonSkipped = 1u << 8,
+  kEdramOptDefault = kEdramOptSkipNoEffectStencilDraws | kEdramOptScissorSync |
+                     kEdramOptBatchedTransfers | kEdramOptSkipOverwrittenReinterpret |
+                     kEdramOptSkipOverwrittenReinterpretTested,
+};
 
 struct RtScale {
   uint32_t x = 1;
@@ -172,7 +202,24 @@ struct RenderTarget {
   // clears; transfers and resets only clear the need), so an equal counter means "still in
   // sync" without rescanning every tile.
   mutable uint64_t no_sync_seq = UINT64_MAX;
+  // Same for NeedsSyncRect(): the counter value and the guest rectangle last found clean.
+  mutable uint64_t no_sync_rect_seq = UINT64_MAX;
+  mutable GuestRect2D no_sync_rect{};
 };
+
+inline bool GuestRectContains(const GuestRect2D& outer, const GuestRect2D& inner) noexcept {
+  return inner.x1 >= outer.x1 && inner.y1 >= outer.y1 && inner.x2 <= outer.x2 &&
+         inner.y2 <= outer.y2;
+}
+
+inline GuestRect2D GuestRectUnion(const GuestRect2D& a, const GuestRect2D& b) noexcept {
+  return {std::min(a.x1, b.x1), std::min(a.y1, b.y1), std::max(a.x2, b.x2),
+          std::max(a.y2, b.y2)};
+}
+
+inline GuestRect2D FullGuestRect(const RenderTarget& rt) noexcept {
+  return {0, 0, int32_t(rt.guest_width), int32_t(rt.guest_height)};
+}
 
 inline HostRect2D ScaleGuestRectToRenderTarget(const RenderTarget& rt, int32_t guest_x1,
                                                int32_t guest_y1, int32_t guest_x2,
@@ -201,19 +248,34 @@ class RenderTargetManager {
     return it != targets_.end() ? it->second.get() : nullptr;
   }
 
+  uint32_t opt() const noexcept { return opt_; }
+  // Draw-log window (--ssx_native_draw_log_frames): frame index to tag transfer log lines
+  // with, UINT64_MAX = no logging.
+  void set_log_frame(uint64_t frame) noexcept { log_frame_ = frame; }
+
   // Returns true if any tile in `rt`'s EDRAM range has a more recent write by another surface.
   bool NeedsSync(const RenderTarget& rt) const noexcept;
+  // Same, limited to the tiles that intersect the guest-pixel rectangle `rect` of `rt`.
+  bool NeedsSyncRect(const RenderTarget& rt, const GuestRect2D& rect) const noexcept;
   // Returns true if a ClearF rectangle on `rt` requires syncing aliased contents first
   // (partial rect clear, or depth-without-stencil clear when an alias wrote stencil).
   bool NeedsPartialClearSync(const RenderTarget& rt, int32_t gx1, int32_t gy1, int32_t gx2,
                              int32_t gy2, bool clear_depth, bool clear_stencil) const noexcept;
 
   // Synchronizes any dirty aliased EDRAM tiles into `rt` before rendering, and if `will_write`,
-  // claims tile ownership for `rt`. Must be called outside dynamic rendering.
+  // claims tile ownership for `rt`. With `rect` (guest pixels), only the tiles intersecting
+  // it are synchronized and claimed; the others keep their owner. Must be called outside
+  // dynamic rendering.
+  // `overwrite_rect` (guest pixels): area the first draw overwrites (see
+  // kEdramOptSkipOverwrittenReinterpret); reinterpretation transfers into tiles entirely
+  // inside it are skipped.
   void PrepareForRender(RenderTarget& rt, bool will_write, bool writes_stencil, AliasOp op,
-                        VkCommandBuffer cmd, VkDescriptorPool transient_pool);
-  // Claims EDRAM tile ownership when an already-active read-only attachment begins writing.
-  void MarkTilesWritten(RenderTarget& rt, bool writes_stencil);
+                        VkCommandBuffer cmd, VkDescriptorPool transient_pool,
+                        const GuestRect2D* rect = nullptr,
+                        const GuestRect2D* overwrite_rect = nullptr);
+  // Claims EDRAM tile ownership when an already-active read-only attachment begins writing
+  // (only the tiles intersecting `rect` when given).
+  void MarkTilesWritten(RenderTarget& rt, bool writes_stencil, const GuestRect2D* rect = nullptr);
 
   // Handles EDRAM aliasing before ClearF / post-resolve clear. Full-surface overwrite clears
   // skip host transfer copies and simply claim ownership. Must be called outside dynamic
@@ -236,6 +298,11 @@ class RenderTargetManager {
 
   size_t count() const { return targets_.size(); }
   uint64_t alias_transfers() const { return alias_transfers_; }
+  // Transfers recorded / tiles they covered, and tiles left to their owner because a pass
+  // only needed the tiles under its scissor (counters only grow; perf stats take deltas).
+  uint64_t transfer_tiles() const { return transfer_tiles_; }
+  uint64_t scissor_limited_syncs() const { return scissor_limited_syncs_; }
+  uint64_t overwrite_skipped_tiles() const { return overwrite_skipped_tiles_; }
   uint64_t alias_unhandled_warnings() const { return alias_unhandled_warnings_; }
   void LogSummary() const;
   void LogAliasSummary() const;
@@ -265,6 +332,9 @@ class RenderTargetManager {
     bool handled = false;
     AliasOp first_op = AliasOp::kDrawRead;
     uint32_t overlap_tiles = 0;
+    // Tiles whose transfer was skipped because the destination draw overwrites them.
+    uint64_t overwrite_skips = 0;
+    uint64_t overwrite_skipped_tiles = 0;
   };
 
   enum class TransferShaderKind : uint8_t {
@@ -318,10 +388,24 @@ class RenderTargetManager {
                       VkCommandBuffer cmd, VkDescriptorPool transient_pool);
   void SyncGuestRect(RenderTarget& dst, int32_t gx1, int32_t gy1, int32_t gx2, int32_t gy2,
                      AliasOp op, VkCommandBuffer cmd, VkDescriptorPool transient_pool);
+  // kEdramOptBatchedTransfers: syncs the dirty tiles of `dst` in the local tile rectangle
+  // [tx1, tx2) x [ty1, ty2) with one transfer per source surface.
+  void SyncTileRect(RenderTarget& dst, uint32_t tx1, uint32_t ty1, uint32_t tx2, uint32_t ty2,
+                    AliasOp op, VkCommandBuffer cmd, VkDescriptorPool transient_pool);
   bool ExecuteTransfer(RenderTarget& src, RenderTarget& dst, uint32_t local_start,
                        uint32_t local_end, VkCommandBuffer cmd, VkDescriptorPool transient_pool);
+  // Copies `guest_rects` (destination guest pixels) from `src` into `dst`.
+  bool ExecuteTransferRects(RenderTarget& src, RenderTarget& dst, const GuestRect2D* guest_rects,
+                            uint32_t rect_count, uint32_t tile_count, VkCommandBuffer cmd,
+                            VkDescriptorPool transient_pool);
 
   bool HasDirtyStencilInRange(const RenderTarget& dst) const noexcept;
+  // kEdramOptSkipOverwrittenReinterpret: marks the reinterpretation-dirty tiles of `rt`
+  // entirely inside `overwrite_rect` as synced without a transfer.
+  void SkipOverwrittenTiles(RenderTarget& rt, const GuestRect2D& overwrite_rect,
+                            VkCommandBuffer cmd);
+  // kEdramOptPoisonSkipped: clears guest rectangles of a color target to magenta.
+  void PoisonRects(RenderTarget& rt, const std::vector<GuestRect2D>& rects, VkCommandBuffer cmd);
 
   const rex::ui::vulkan::VulkanDevice* vulkan_device_ = nullptr;
   uint32_t resolution_scale_ = 1;
@@ -334,6 +418,22 @@ class RenderTargetManager {
   uint64_t alias_transfers_ = 0;
   uint64_t alias_unhandled_warnings_ = 0;
   uint64_t alias_clear_overwrites_ = 0;
+  uint64_t transfer_tiles_ = 0;
+  uint64_t scissor_limited_syncs_ = 0;
+  uint64_t overwrite_skipped_tiles_ = 0;
+  uint32_t opt_ = kEdramOptDefault;
+  uint64_t log_frame_ = UINT64_MAX;
+
+  // SyncTileRect scratch: dirty runs (one tile row each) grouped by source.
+  struct DirtyRun {
+    RenderTarget* src;
+    uint32_t ty;
+    uint32_t tx1;
+    uint32_t tx2;
+  };
+  std::vector<DirtyRun> dirty_runs_;
+  std::vector<GuestRect2D> transfer_rects_;
+  std::vector<HostRect2D> transfer_host_rects_;
 
   // Transfer graphics pipelines.
   bool transfer_ready_ = false;

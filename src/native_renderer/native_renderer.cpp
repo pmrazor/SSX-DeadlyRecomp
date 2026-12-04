@@ -723,6 +723,7 @@ bool NativeRenderer::BeginCommandsLocked() {
   active_color_ = nullptr;
   active_depth_ = nullptr;
   active_color_written_ = false;
+  active_color_partial_ = false;
   active_depth_written_ = false;
   current_pass_draws_ = 0;
   GpuTiming().BeginSubmission(current_slot_, slot.cmd);
@@ -787,6 +788,7 @@ void NativeRenderer::EndRenderingLocked(PassEnd reason) {
   rendering_active_ = false;
   active_color_written_ = false;
   active_depth_written_ = false;
+  active_color_partial_ = false;
 }
 
 bool NativeRenderer::SubmitLocked() {
@@ -936,8 +938,14 @@ bool NativeRenderer::WidenToCurrentPassLocked(RenderTarget*& color,
   }
   // The extra attachment is only carried along (not written), but beginning or keeping
   // the pass must not need an EDRAM transfer into it.
-  if (!color && pass_color && render_target_manager_->NeedsSync(*pass_color)) {
-    return false;
+  if (!color && pass_color) {
+    const bool needs_sync =
+        (rendering_active_ && active_color_partial_ && pass_color == active_color_)
+            ? render_target_manager_->NeedsSyncRect(*pass_color, active_color_rect_)
+            : render_target_manager_->NeedsSync(*pass_color);
+    if (needs_sync) {
+      return false;
+    }
   }
   if (!depth && pass_depth && render_target_manager_->NeedsSync(*pass_depth)) {
     return false;
@@ -982,15 +990,43 @@ bool NativeRenderer::CanFoldPendingClearLocked(RenderTarget* color, RenderTarget
          uint32_t(pc.rect.offset.y) + pc.rect.extent.height <= area.height;
 }
 
+bool NativeRenderer::ActiveColorInSyncLocked(const GuestRect2D* rect) {
+  RenderTarget& color = *active_color_;
+  if (!active_color_partial_) {
+    return !render_target_manager_->NeedsSync(color);
+  }
+  if (rect && (rect->x2 <= rect->x1 || rect->y2 <= rect->y1 ||
+               GuestRectContains(active_color_rect_, *rect))) {
+    return !render_target_manager_->NeedsSyncRect(color, active_color_rect_);
+  }
+  const GuestRect2D full = FullGuestRect(color);
+  const GuestRect2D grown = rect ? GuestRectUnion(active_color_rect_, *rect) : full;
+  if (render_target_manager_->NeedsSyncRect(color, grown)) {
+    return false;
+  }
+  // The extra tiles need no transfer: keep the pass and widen its synced area (and its
+  // claim when the pass already writes color; otherwise the caller claims it).
+  active_color_rect_ = grown;
+  active_color_partial_ = !GuestRectContains(grown, full);
+  if (active_color_written_) {
+    render_target_manager_->MarkTilesWritten(
+        color, false, active_color_partial_ ? &active_color_rect_ : nullptr);
+  }
+  return true;
+}
+
 bool NativeRenderer::BeginRenderingLocked(RenderTarget* color, bool color_written,
                                           AliasOp color_op, RenderTarget* depth,
-                                          bool depth_written, bool stencil_written) {
+                                          bool depth_written, bool stencil_written,
+                                          const GuestRect2D* color_rect,
+                                          const GuestRect2D* color_overwrite) {
   const bool depth_modified = depth_written || stencil_written;
   if (rendering_active_ && active_color_ == color && active_depth_ == depth &&
-      (!color || !render_target_manager_->NeedsSync(*color)) &&
+      (!color || ActiveColorInSyncLocked(color_rect)) &&
       (!depth || !render_target_manager_->NeedsSync(*depth))) {
     if (color && color_written && !active_color_written_) {
-      render_target_manager_->MarkTilesWritten(*color, false);
+      render_target_manager_->MarkTilesWritten(
+          *color, false, active_color_partial_ ? &active_color_rect_ : nullptr);
       active_color_written_ = true;
     }
     if (depth && depth_modified && !active_depth_written_) {
@@ -1010,7 +1046,8 @@ bool NativeRenderer::BeginRenderingLocked(RenderTarget* color, bool color_writte
     }
     return BeginRenderingCoreLocked(color, color_written || (clears.clear_color && clears.color),
                                     color_op, depth, depth_written || clears.clear_depth,
-                                    stencil_written || clears.stencil_written, &clears);
+                                    stencil_written || clears.stencil_written, &clears,
+                                    color_rect, color_overwrite);
   }
   PassEnd reason = PassEnd::kOther;
   if (perf_on_) {
@@ -1022,13 +1059,15 @@ bool NativeRenderer::BeginRenderingLocked(RenderTarget* color, bool color_writte
   }
   EndRenderingLocked(reason);
   return BeginRenderingCoreLocked(color, color_written, color_op, depth, depth_written,
-                                  stencil_written, nullptr);
+                                  stencil_written, nullptr, color_rect, color_overwrite);
 }
 
 bool NativeRenderer::BeginRenderingCoreLocked(RenderTarget* color, bool color_written,
                                               AliasOp color_op, RenderTarget* depth,
                                               bool depth_written, bool stencil_written,
-                                              const PendingClear* clears) {
+                                              const PendingClear* clears,
+                                              const GuestRect2D* color_rect,
+                                              const GuestRect2D* color_overwrite) {
   const bool depth_modified = depth_written || stencil_written;
   VkCommandBuffer cmd = slots_[current_slot_].cmd;
   VkDescriptorPool pool = slots_[current_slot_].transient_pool;
@@ -1037,8 +1076,18 @@ bool NativeRenderer::BeginRenderingCoreLocked(RenderTarget* color, bool color_wr
                                              AliasOp::kDrawRead, cmd, pool);
     render_target_manager_->TransitionToAttachment(*depth, cmd);
   }
+  // kEdramOptScissorSync: when the color target needs a transfer and the first draw can only
+  // touch part of it, sync / claim just those tiles. Later draws that reach further either
+  // find the extra tiles in sync (ActiveColorInSyncLocked) or begin a new pass.
+  const GuestRect2D* color_sync_rect = nullptr;
+  if (color && color_rect && (render_target_manager_->opt() & kEdramOptScissorSync) &&
+      !GuestRectContains(*color_rect, FullGuestRect(*color)) &&
+      render_target_manager_->NeedsSync(*color)) {
+    color_sync_rect = color_rect;
+  }
   if (color) {
-    render_target_manager_->PrepareForRender(*color, color_written, false, color_op, cmd, pool);
+    render_target_manager_->PrepareForRender(*color, color_written, false, color_op, cmd, pool,
+                                             color_sync_rect, color_overwrite);
     render_target_manager_->TransitionToAttachment(*color, cmd);
   }
   uint32_t width = UINT32_MAX, height = UINT32_MAX;
@@ -1175,6 +1224,10 @@ bool NativeRenderer::BeginRenderingCoreLocked(RenderTarget* color, bool color_wr
   active_depth_ = depth;
   active_color_written_ = color && color_written;
   active_depth_written_ = depth && depth_modified;
+  active_color_partial_ = color_sync_rect != nullptr;
+  if (color_sync_rect) {
+    active_color_rect_ = *color_sync_rect;
+  }
   render_area_ = info.renderArea;
   if (late_clear_count) {
     VkClearRect clear_rect{};
@@ -1843,10 +1896,14 @@ void NativeRenderer::Swap(uint8_t* base, uint32_t dev, uint32_t frontbuffer) {
     } else if (gpu_now_ns - gpu_report_start_ns_ >= 1000000000ull) {
       std::string gpu_line;
       std::string top_passes_line;
-      if (GpuTiming().TakeReport(gpu_line, top_passes_line)) {
+      std::string transfers_line;
+      if (GpuTiming().TakeReport(gpu_line, top_passes_line, transfers_line)) {
         REXLOG_INFO("{}", gpu_line);
         if (!top_passes_line.empty()) {
           REXLOG_INFO("{}", top_passes_line);
+        }
+        if (!transfers_line.empty()) {
+          REXLOG_INFO("{}", transfers_line);
         }
       }
       gpu_report_start_ns_ = gpu_now_ns;
@@ -1961,15 +2018,27 @@ void NativeRenderer::PerfReportLocked() {
     for (size_t i = 0; i < size_t(PassEnd::kCount); ++i) {
       ends += fmt::format(" {}={:.1f}", kPassEndNames[i], double(perf_.pass_ends[i]) / frames);
     }
+    std::array<uint64_t, 3> xfer_now{};
+    if (render_target_manager_) {
+      xfer_now = {render_target_manager_->alias_transfers(),
+                  render_target_manager_->transfer_tiles(),
+                  render_target_manager_->scissor_limited_syncs()};
+    }
     REXLOG_INFO(
         "NativeRenderer perf: passes/f={:.1f} empty={:.1f} ends/f:{} | merge={} merged_draws/f={:.1f} "
         "no_effect_draws/f={:.1f} "
-        "clears/f: in_pass={:.1f} deferred={:.1f} folded={:.1f} load_op_clear={:.1f}",
+        "clears/f: in_pass={:.1f} deferred={:.1f} folded={:.1f} load_op_clear={:.1f} | "
+        "edram xfer/f={:.2f} tiles/f={:.0f} scissor_syncs/f={:.2f} (opt={})",
         double(perf_.render_passes) / frames, double(perf_.empty_passes) / frames, ends,
         pass_merge_ ? "on" : "off", double(perf_.merged_draws) / frames,
         double(perf_.no_effect_draws) / frames,
         double(perf_.inpass_clears) / frames, double(perf_.deferred_clears) / frames,
-        double(perf_.folded_clears) / frames, double(perf_.load_op_clears) / frames);
+        double(perf_.folded_clears) / frames, double(perf_.load_op_clears) / frames,
+        double(xfer_now[0] - perf_xfer_base_[0]) / frames,
+        double(xfer_now[1] - perf_xfer_base_[1]) / frames,
+        double(xfer_now[2] - perf_xfer_base_[2]) / frames,
+        render_target_manager_ ? render_target_manager_->opt() : 0u);
+    perf_xfer_base_ = xfer_now;
     perf_.pass_ends.fill(0);
     perf_.empty_passes = perf_.merged_draws = perf_.no_effect_draws = perf_.inpass_clears = perf_.deferred_clears =
         perf_.folded_clears = perf_.load_op_clears = 0;

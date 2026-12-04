@@ -16,6 +16,7 @@ set(SSX_SOURCES
     src/overrides.cpp
     src/auto_driver.cpp
     src/d3d_trace.cpp
+    src/log_filter.cpp
     src/crash_handler.cpp
     src/native_renderer/native_graphics_system.cpp
     src/native_renderer/native_renderer.cpp

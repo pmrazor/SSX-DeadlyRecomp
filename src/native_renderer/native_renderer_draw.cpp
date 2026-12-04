@@ -737,8 +737,32 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
   // visibility query (a guest occlusion-style test the native renderer has no query
   // for) changes nothing; skipping it avoids a depth-only render pass and the pass
   // break back to the color target.
+  // kEdramOptSkipNoEffectStencilDraws extends this to stencil-tested draws whose stencil
+  // ops or write masks keep every value (races: a Hi-Stencil style EQUAL test on the
+  // half-res 4x MSAA depth that otherwise forces a full depth + stencil EDRAM transfer).
+  bool stencil_may_write = normalized_depth.stencil_enable != 0;
+  if (stencil_may_write &&
+      (render_target_manager_->opt() & kEdramOptSkipNoEffectStencilDraws)) {
+    auto face_may_write = [](rex::graphics::xenos::StencilOp fail,
+                             rex::graphics::xenos::StencilOp zpass,
+                             rex::graphics::xenos::StencilOp zfail, uint32_t write_mask) {
+      using rex::graphics::xenos::StencilOp;
+      return write_mask != 0u && (fail != StencilOp::kKeep || zpass != StencilOp::kKeep ||
+                                  zfail != StencilOp::kKeep);
+    };
+    const auto ref_front = regs.Get<reg::RB_STENCILREFMASK>();
+    stencil_may_write = face_may_write(normalized_depth.stencilfail, normalized_depth.stencilzpass,
+                                       normalized_depth.stencilzfail, ref_front.stencilwritemask);
+    if (!stencil_may_write && primitive_polygonal && normalized_depth.backface_enable) {
+      const auto ref_back =
+          regs.Get<reg::RB_STENCILREFMASK>(rex::graphics::XE_GPU_REG_RB_STENCILREFMASK_BF);
+      stencil_may_write =
+          face_may_write(normalized_depth.stencilfail_bf, normalized_depth.stencilzpass_bf,
+                         normalized_depth.stencilzfail_bf, ref_back.stencilwritemask);
+    }
+  }
   if (pass_merge_ && !need_color && !(normalized_depth.z_enable && normalized_depth.z_write_enable) &&
-      !normalized_depth.stencil_enable && !regs.Get<reg::PA_SC_VIZ_QUERY>().viz_query_ena) {
+      !stencil_may_write && !regs.Get<reg::PA_SC_VIZ_QUERY>().viz_query_ena) {
     ++stats_.draws_no_effect;
     if (perf_on_) {
       ++perf_.no_effect_draws;
@@ -750,6 +774,7 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
   if (!BeginCommandsLocked()) {
     return DrawResult::kFailed;
   }
+  render_target_manager_->set_log_frame(log_draw ? frame_index_ : UINT64_MAX);
   lap.Mark(PerfStage::kDrawOther);
   SubmissionSlot& slot = slots_[current_slot_];
   VkCommandBuffer cmd = slot.cmd;
@@ -1337,9 +1362,75 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
   }
   const AliasOp color_op =
       full_color_overwrite ? AliasOp::kDrawPossibleOverwrite : AliasOp::kDrawRead;
+  // kEdramOptScissorSync: guest pixels of the color target this draw can touch (the
+  // scissor bounds rasterization); an empty rectangle when it does not use color.
+  GuestRect2D color_touch{};
+  const GuestRect2D* color_touch_ptr = nullptr;
+  if (pass_color && (render_target_manager_->opt() & kEdramOptScissorSync)) {
+    if (!color_rt) {
+      color_touch_ptr = &color_touch;
+    } else if (draw_scale.x == color_rt->scale_x && draw_scale.y == color_rt->scale_y) {
+      const uint32_t sx = std::max(color_rt->scale_x, 1u);
+      const uint32_t sy = std::max(color_rt->scale_y, 1u);
+      color_touch.x1 = int32_t(std::min(scissor.offset[0] / sx, color_rt->guest_width));
+      color_touch.y1 = int32_t(std::min(scissor.offset[1] / sy, color_rt->guest_height));
+      color_touch.x2 = int32_t(std::min((scissor.offset[0] + scissor.extent[0] + sx - 1u) / sx,
+                                        color_rt->guest_width));
+      color_touch.y2 = int32_t(std::min((scissor.offset[1] + scissor.extent[1] + sy - 1u) / sy,
+                                        color_rt->guest_height));
+      color_touch_ptr = &color_touch;
+    }
+  }
+  // kEdramOptSkipOverwrittenReinterpret(Tested): guest pixels this draw overwrites when it
+  // begins a pass (viewport and scissor; no blending, all channels, nothing that can drop
+  // pixels besides, with the second bit, the depth / stencil test).
+  GuestRect2D color_overwrite{};
+  const GuestRect2D* color_overwrite_ptr = nullptr;
+  const uint32_t edram_opt = render_target_manager_->opt();
+  if (color_rt &&
+      (edram_opt & (kEdramOptSkipOverwrittenReinterpret |
+                    kEdramOptSkipOverwrittenReinterpretTested)) &&
+      !blend_enable && color_write_mask == 0xFu &&
+      draw_scale.x == color_rt->scale_x && draw_scale.y == color_rt->scale_y &&
+      !(ps.shader && ps.shader->kills_pixels())) {
+    const auto color_control = regs.Get<reg::RB_COLORCONTROL>();
+    const bool alpha_drops =
+        (color_control.alpha_test_enable &&
+         color_control.alpha_func != rex::graphics::xenos::CompareFunction::kAlways) ||
+        color_control.alpha_to_mask_enable;
+    // depth_test is set whenever a depth target is bound; only a real compare drops pixels.
+    const bool tested =
+        stencil_test ||
+        (depth_rt && normalized_depth.z_enable &&
+         normalized_depth.zfunc != rex::graphics::xenos::CompareFunction::kAlways);
+    if (!alpha_drops &&
+        (edram_opt & (tested ? kEdramOptSkipOverwrittenReinterpretTested
+                             : kEdramOptSkipOverwrittenReinterpret))) {
+      const int64_t hx1 = std::max<int64_t>(viewport_info.xy_offset[0], scissor.offset[0]);
+      const int64_t hy1 = std::max<int64_t>(viewport_info.xy_offset[1], scissor.offset[1]);
+      const int64_t hx2 = std::min<int64_t>(
+          int64_t(viewport_info.xy_offset[0]) + int64_t(viewport_info.xy_extent[0]),
+          int64_t(scissor.offset[0]) + int64_t(scissor.extent[0]));
+      const int64_t hy2 = std::min<int64_t>(
+          int64_t(viewport_info.xy_offset[1]) + int64_t(viewport_info.xy_extent[1]),
+          int64_t(scissor.offset[1]) + int64_t(scissor.extent[1]));
+      if (hx2 > hx1 && hy2 > hy1 && hx1 >= 0 && hy1 >= 0) {
+        // Inward rounding to guest pixels.
+        const int64_t sx = std::max(color_rt->scale_x, 1u);
+        const int64_t sy = std::max(color_rt->scale_y, 1u);
+        color_overwrite.x1 = int32_t((hx1 + sx - 1) / sx);
+        color_overwrite.y1 = int32_t((hy1 + sy - 1) / sy);
+        color_overwrite.x2 = int32_t(hx2 / sx);
+        color_overwrite.y2 = int32_t(hy2 / sy);
+        if (color_overwrite.x2 > color_overwrite.x1 && color_overwrite.y2 > color_overwrite.y1) {
+          color_overwrite_ptr = &color_overwrite;
+        }
+      }
+    }
+  }
   lap.Mark(PerfStage::kRecord);
   if (!BeginRenderingLocked(pass_color, color_rt != nullptr, color_op, pass_depth, depth_written,
-                            stencil_written)) {
+                            stencil_written, color_touch_ptr, color_overwrite_ptr)) {
     return DrawResult::kFailed;
   }
   lap.Mark(PerfStage::kBeginRendering);
@@ -1521,6 +1612,7 @@ void NativeRenderer::ClearF(uint8_t* base, uint32_t dev, uint32_t flags, uint32_
   if (!IsPlausibleGuestAddr(dev)) {
     return;
   }
+  render_target_manager_->set_log_frame(ShouldLogDrawsLocked() ? frame_index_ : UINT64_MAX);
   state_decoder_->LoadRenderTargetInfo(base, dev);
   if (!BeginCommandsLocked()) {
     return;
@@ -1723,6 +1815,7 @@ void NativeRenderer::Resolve(uint8_t* base, uint32_t dev, uint32_t flags, uint32
   if (!initialized_ || !draws_supported_ || !REXCVAR_GET(ssx_native_draws) || !base) {
     return;
   }
+  render_target_manager_->set_log_frame(ShouldLogDrawsLocked() ? frame_index_ : UINT64_MAX);
   const bool has_dest = IsPlausibleGuestAddr(dest_texture);
   const bool clear_color = (flags & 0x100u) != 0;
   const bool clear_ds = (flags & 0x200u) != 0;
@@ -1838,8 +1931,21 @@ void NativeRenderer::Resolve(uint8_t* base, uint32_t dev, uint32_t flags, uint32
         // from a 1x color alias when the whole source rect was last written there.
         RenderTarget* copy_src = src;
         RenderTarget* alias_1x = nullptr;
-        render_target_manager_->PrepareForResolve(
-            *src, gx1, gy1, gx2, gy2, cmd, slots_[current_slot_].transient_pool, alias_1x);
+        // The copy reads only what fits in the destination mip from the dest point
+        // (TextureManager::RecordResolveCopy); with kEdramOptScissorSync only those source
+        // tiles are synced (races resolve a 320x180 corner of a 1280x720 surface).
+        int32_t sync_x2 = gx2, sync_y2 = gy2;
+        if ((render_target_manager_->opt() & kEdramOptScissorSync) && dx >= 0 && dy >= 0 &&
+            fetch_extent.width && fetch_extent.height) {
+          const uint32_t mip_w = std::max(fetch_extent.width >> level, 1u);
+          const uint32_t mip_h = std::max(fetch_extent.height >> level, 1u);
+          if (uint32_t(dx) < mip_w && uint32_t(dy) < mip_h) {
+            sync_x2 = std::min(gx2, gx1 + int32_t(mip_w - uint32_t(dx)));
+            sync_y2 = std::min(gy2, gy1 + int32_t(mip_h - uint32_t(dy)));
+          }
+        }
+        render_target_manager_->PrepareForResolve(*src, gx1, gy1, sync_x2, sync_y2, cmd,
+                                                  slots_[current_slot_].transient_pool, alias_1x);
         if (alias_1x != nullptr) {
           copy_src = alias_1x;
         }

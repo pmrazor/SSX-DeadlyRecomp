@@ -303,11 +303,21 @@ class NativeRenderer {
   // Ends the active render pass (if a clear is pending, its pass is begun and ended
   // first). `reason` is only used for --ssx_native_perf_stats.
   void EndRenderingLocked(PassEnd reason = PassEnd::kOther);
+  // `color_rect` (guest pixels of `color`): bound of the color pixels the draw can touch
+  // (its scissor); nullptr = the whole target. `color_overwrite`: pixels the draw
+  // overwrites (RenderTargetManager::PrepareForRender), used only when it begins the pass.
   bool BeginRenderingLocked(RenderTarget* color, bool color_written, AliasOp color_op,
-                            RenderTarget* depth, bool depth_written, bool stencil_written);
+                            RenderTarget* depth, bool depth_written, bool stencil_written,
+                            const GuestRect2D* color_rect = nullptr,
+                            const GuestRect2D* color_overwrite = nullptr);
   bool BeginRenderingCoreLocked(RenderTarget* color, bool color_written, AliasOp color_op,
                                 RenderTarget* depth, bool depth_written, bool stencil_written,
-                                const PendingClear* clears);
+                                const PendingClear* clears, const GuestRect2D* color_rect = nullptr,
+                                const GuestRect2D* color_overwrite = nullptr);
+  // kEdramOptScissorSync: whether the active pass's color attachment is in sync for a draw
+  // touching `rect` (nullptr = whole target). Grows a scissor-limited pass's synced area when
+  // the extra tiles need no transfer (claiming them if the pass already writes color).
+  bool ActiveColorInSyncLocked(const GuestRect2D* rect);
   // Pass merge: if the active (or pending clear) pass has every attachment in
   // (color, depth) plus others that need no EDRAM sync and its render area covers the
   // needed targets, widens (color, depth) to that pass's attachments and returns true.
@@ -370,6 +380,12 @@ class NativeRenderer {
   RenderTarget* active_depth_ = nullptr;
   bool active_color_written_ = false;
   bool active_depth_written_ = false;
+  // kEdramOptScissorSync: the active pass's color attachment was synced / claimed only in
+  // active_color_rect_ (guest pixels); its other tiles may still belong to another surface.
+  bool active_color_partial_ = false;
+  GuestRect2D active_color_rect_{};
+  // RenderTargetManager transfer / tile / scissor-sync counters at the last perf report.
+  std::array<uint64_t, 3> perf_xfer_base_{};
   VkRect2D render_area_{};
   PendingClear pending_clear_;
   // --ssx_native_pass_merge (read at initialization).

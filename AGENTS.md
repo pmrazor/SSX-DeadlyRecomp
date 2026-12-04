@@ -26,11 +26,11 @@
 | `src/native_renderer/native_renderer.{h,cpp}` | Native Vulkan D3D9 HLE renderer (lifecycle, host fence timeline, async resource sync, float constant banks, present compute pipeline) |
 | `src/native_renderer/native_renderer_draw.cpp` | Native draw (`DrawIndexed`, `DrawAuto`, `DrawUP`), `ClearF`, and `Resolve` command recording via dynamic rendering; caches the recorded pipeline/descriptor-set/dynamic state per render pass and binds the ring index buffer once per submission |
 | `src/native_renderer/perf_stats.h` | Guest-thread cost accounting for `--ssx_native_perf_stats` (`PerfStage`, `PassEnd` render-pass end reasons, `PerfLap`, `PerfScope`; all no-ops behind a cached bool when off) |
-| `src/native_renderer/gpu_timer.{h,cpp}` | Per-submission-slot Vulkan timestamp query pools for `--ssx_native_gpu_timing` (`GpuTimer`, `GpuTimerScope`): regions are bracketed outside render passes, results are read without WAIT on completed slots, and the once-per-second report ranks render passes by label (color/depth size+format+MSAA, draws/pass) |
+| `src/native_renderer/gpu_timer.{h,cpp}` | Per-submission-slot Vulkan timestamp query pools for `--ssx_native_gpu_timing` (`GpuTimer`, `GpuTimerScope`): regions are bracketed outside render passes, results are read without WAIT on completed slots, and the once-per-second report ranks render passes by label (color/depth size+format+MSAA, draws/pass) and EDRAM transfers by label (source>destination format, tiles) |
 | `src/native_renderer/state_decoder.{h,cpp}` | `D3DDevice` big-endian shadow-register decoder into `RegisterFile`, host RT format mapping, and `SystemConstants` builder |
 | `src/native_renderer/buffer_manager.{h,cpp}` | Vertex/index/constant upload (`BufferManager`): a persistent static vertex buffer cache and static converted-index-buffer cache (promoted after a buffer is reused on a later frame, invalidated through `PhysicalWriteWatcher`, demoted to the transient path when rewritten often), per-submission transient vertex rings (referenced index range only, de-duplicated) and per-submission UBO / dynamic index rings |
 | `src/native_renderer/physical_write_watcher.h` | Shared guest physical-memory write watch (`PhysicalWriteWatcher`): one invalidation callback, 4 KiB page / 256 KiB block write epochs checked lock-free by the texture and buffer caches |
-| `src/native_renderer/render_target_manager.{h,cpp}` | Host color and depth/stencil EDRAM render target image cache (`RenderTargetManager`; 2048-tile EDRAM range/ownership tracker, one-shot alias pair logging and shutdown summary, host-side color/depth 1x↔MSAA and same-layout format-reinterpretation ownership transfers via `--ssx_native_edram_transfers`, and `FindNewerColorAlias` for 1x→MSAA color resolve blits) |
+| `src/native_renderer/render_target_manager.{h,cpp}` | Host color and depth/stencil EDRAM render target image cache (`RenderTargetManager`; 2048-tile EDRAM range/ownership tracker, one-shot alias pair logging and shutdown summary, host-side color/depth 1x↔MSAA and same-layout format-reinterpretation ownership transfers via `--ssx_native_edram_transfers`, `FindNewerColorAlias` for 1x→MSAA color resolve blits, and the `--ssx_native_edram_transfer_opt` reductions: scissor-limited sync/claim, batched per-source transfers, overwritten-reinterpretation skips with a magenta debug mode) |
 | `src/native_renderer/alias_transfer_shaders.h` | Precompiled SPIR-V fullscreen vertex shader and 1x/MSAA color, depth, and stencil-bit fragment shaders for `RenderTargetManager` EDRAM ownership transfers |
 | `src/native_renderer/pipeline_cache.{h,cpp}` | Descriptor set/pipeline layouts, SPIR-V `VkShaderModule` (de-duplicated by SPIR-V hash), `VkSampler`, and graphics `VkPipeline` cache (backed by a `VkPipelineCache`; `StablePipelineKey` run-independent pipeline identity, pre-warmed pipeline map adopted on the first draw-path miss, `GuestCreationStats` guest-thread translation/module/pipeline counters) |
 | `src/native_renderer/shader_storage.{h,cpp}` | Persistent shader/pipeline cache and startup pre-warm (`ShaderStorage`, `--ssx_native_shader_cache`, `--ssx_native_shader_cache_dir`): records translated guest ucode + modification values and created pipelines in `shaders.bin`, saves the `VkPipelineCache` as `pipelines.vkc` (device/driver/UUID-checked), re-translates and re-creates them on worker threads from `InitializeShaderStorage` before the guest starts; atomic saves every 30 s when dirty and at shutdown |
@@ -39,6 +39,7 @@
 | `src/native_renderer/shader_manager.{h,cpp}` | Guest VS/PS/VDecl registry, host XDK vfetch/interpolator patcher, `SpirvShaderTranslator` SPIR-V cache, `--ssx_native_shader_test` & `--ssx_native_vs_patch_test` |
 | `src/native_renderer/d3d_hooks.{h,cpp}` | Consolidated guest D3D9 hooks shared between `--ssx_renderer=native`, `--ssx_native_vs_patch_test`, and `--ssx_d3d_trace` |
 | `src/d3d_trace.h`, `src/d3d_trace.cpp` | Optional runtime D3D9 call trace (`--ssx_d3d_trace`, writes `ssx_d3d_trace.txt`) |
+| `src/log_filter.{h,cpp}` | Wraps the `gpu` log category's sinks (`InstallGpuLogFilter` in `SsxApp::OnPostSetup`) with a thread-safe filter for known-harmless repeated messages (MoltenVK primitive-restart warning): forwards the first occurrence, drops the rest, and logs `suppressed N repeated ...` at shutdown (`LogGpuLogFilterSummary`). Add patterns to `kSuppressedPatterns` |
 | `src/fps_overlay.h`, `src/frame_stats.h` | ImGui FPS overlay and the guest frame stats it displays |
 | `src/crash_handler.cpp` | Windows crash reporting to `ssx_crash.txt` |
 | `src/auto_driver.{h,cpp}`, `src/png_writer.h` | In-process automation (`AutoRunner`, `--ssx_auto_*` cvars): synthetic gamepad input driver registered on the runtime's input system, script / auto-press runner, and guest-output PNG screenshots via `Presenter::CaptureGuestOutput` |
@@ -89,7 +90,9 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
   `--ssx_d3d_trace`, `--ssx_native_draws`, `--ssx_native_draw_log_frames`,
   `--ssx_native_draw_log_start_seconds`, `--ssx_native_draw_log_stride`,
   `--ssx_native_predication_diag`,
-  `--ssx_native_edram_transfers`, `--ssx_native_resolve_dump`,
+  `--ssx_native_edram_transfers`, `--ssx_native_edram_transfer_opt=MASK` (default `-1` = 31,
+  init-only, `0` = previous behaviour; see "Native renderer performance"),
+  `--ssx_native_resolve_dump`,
   `--ssx_native_shader_test`, `--ssx_native_texture_dump`, `--ssx_native_texture_watch`,
   `--ssx_native_texture_stats`, `--ssx_native_texture_fetch_diag`,
   `--ssx_native_vs_patch_test`, `--ssx_native_perf_stats`, `--ssx_native_gpu_timing`,
@@ -204,9 +207,10 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
      and µs per draw.
   2b. `passes/f empty ends/f: targets subset superset sync clear resolve texload rtcreate
      submit other | merge merged_draws/f no_effect_draws/f clears/f: in_pass deferred folded
-     load_op_clear`: why each render pass ended (`PassEnd`; in races ~44 of ~50 passes end
-     at a resolve copy, which cannot run inside a pass) and what `--ssx_native_pass_merge`
-     saved.
+     load_op_clear | edram xfer/f tiles/f scissor_syncs/f (opt=MASK)`: why each render pass
+     ended (`PassEnd`; in races ~44 of ~50 passes end at a resolve copy, which cannot run
+     inside a pass), what `--ssx_native_pass_merge` saved, and the EDRAM alias transfers /
+     tiles per frame (`--ssx_native_edram_transfer_opt`).
   3. Per-stage µs per draw: `mutex`, `const_sync`, `decode`, `shader`, `rt`, `tex`,
      `samp`, `desc`, `vtx`, `idx`, `cpack`, `cupload`, `pipe`, `begin_rt`, `record`,
      `other` (draw-hook time not charged to a named stage). A fourth line reports vertex
@@ -236,8 +240,9 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
   `NativeRenderer gpu: frame=X ms passes=X (N) resolves=X (N) transfers=X (N) texload=X (N) present=X other=X bracketed=X`
   where `frame` is the first-to-last timestamp span of the whole command buffer and `other`
   is the unbracketed remainder, plus a second line with the top 8 pass labels by GPU
-  ms/frame (`n/f`, `draws/pass`). Averages are per collected submission, so the few frames
-  still in other slots do not skew the window.
+  ms/frame (`n/f`, `draws/pass`) and a third with the top 6 EDRAM transfers by label
+  (`[src>dst Nt]`, `ds` prefix for depth, `/4x` for MSAA). Averages are per collected
+  submission, so the few frames still in other slots do not skew the window.
 - Measurement recipe (automated run; the helicopter interior at ~55-90 s settles at
   ~150-170 draws/frame, the race after ~90 s at ~1000+):
   `tools\run_ssx_auto.ps1 -Seconds 150 -MenuSeconds 200 -ExtraArgs "--ssx_renderer=native --ssx_present_interval=1 --video_mode_refresh_rate=480 --ssx_native_perf_stats=true --log_file=<out>\run.log"`.
@@ -261,6 +266,22 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
   `STORE` and loads `LOAD` otherwise (EDRAM aliasing can read any target later). Race
   (RTX 4070): 57.5 → 50.5 passes/f, 3 → 1 clear-only passes/f, 12 `LOAD_OP_CLEAR`/f; GPU
   time unchanged on desktop (~3.7 ms).
+- EDRAM alias transfers (`--ssx_native_edram_transfer_opt=MASK`, default `-1` = 31, init-only;
+  `RenderTargetManager::opt()`): bit 1 skips stencil-tested draws that cannot write
+  anything (the race's only draw on the half-res 4x MSAA depth, which forced a depth + 8
+  stencil-bit transfer); 2 syncs / claims only the tiles under the draw's scissor when it
+  begins a pass on a dirty color target (`active_color_partial_` / `active_color_rect_` in
+  `NativeRenderer`, `ActiveColorInSyncLocked`) and only the source tiles a resolve copies;
+  4 batches each source's dirty rectangles into one transfer (`SyncTileRect`,
+  `ExecuteTransferRects`) with a tight render area and `LOAD_OP_DONT_CARE` on full cover;
+  8 / 16 skip same-base color format reinterpretation transfers into tiles the pass's first
+  draw overwrites (16 also when it is depth / stencil tested); 256 is a debug mode that
+  fills those skipped tiles with magenta (check screenshots for magenta; a positive control
+  is the same run with `--ssx_native_debug_tiny_viewport`). A race frame went from 3
+  transfers / 2112 tiles to one 4-tile transfer: RTX 4070 2160p transfers 1.70 → 0.004
+  ms/frame, GPU frame 16.3 → 14.4 ms, 61 → 69 fps. Inside the draw-log window
+  (`--ssx_native_draw_log_frames`) every transfer logs an `xfer f<frame> src -> dst tiles=
+  rects= area=` line.
 - Costs reduced or removed in the draw path (measured with `--ssx_native_perf_stats`):
   the shadow register block is still decoded per draw, but that only costs ~0.1 µs, so it
   was left alone; the wins came from caching per-draw pipeline/descriptor/dynamic state
@@ -321,6 +342,15 @@ Hand-fixed boundaries go to `ssx_functions.toml`. Re-run codegen afterwards.
   to bisect command list `Close()` failures.
 - Vulkan GPU debugging: enable RenderDoc's layer and pass `--renderdoc_capture_swap=N`
   (`-1` = capture after F11).
+- On macOS / MoltenVK, a strip pipeline with `primitiveRestartEnable = VK_FALSE`
+  makes MoltenVK log `Metal does not support disabling primitive restart` through
+  the SDK debug-utils messenger (gated by the SDK cvar
+  `vulkan_log_debug_messages`, default on). The warning is harmless and cannot be
+  avoided by pipeline state alone without risking real indices equal to Metal's
+  fixed strip cut value (Metal always restarts strips), so `src/log_filter.cpp`
+  forwards the first occurrence, drops the repeats and logs the suppressed count
+  at shutdown. Use `--vulkan_log_debug_messages=false` to turn the Vulkan debug
+  messenger (and the warning) off entirely.
 - 2x resolution fixes are D3D12-only; use 1x on Vulkan.
 - Guest shader containers (`pFunction`): `+4` ucode offset, `+8` ucode size, `+0x18`
   header offset of a program descriptor (`desc+0` program offset inside the ucode blob,

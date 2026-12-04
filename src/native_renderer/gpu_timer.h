@@ -45,6 +45,7 @@ class GpuTimer {
   // Apple GPUs refuse buffers above 32 KiB (4096 queries); 8192 failed silently there.
   static constexpr uint32_t kMaxQueriesPerSlot = 2048;
   static constexpr size_t kTopPassLabels = 8;
+  static constexpr size_t kTopTransferLabels = 6;
 
   // Creates one timestamp query pool per submission slot. Returns false (and
   // logs once) if the cvar is off or the graphics queue / device has no
@@ -71,8 +72,9 @@ class GpuTimer {
   void End(VkCommandBuffer cmd, uint32_t draw_count = 0);
 
   // Formats the once-per-second report and resets the window. Returns false
-  // when timing is off. The top-passes line is empty when there are no passes.
-  bool TakeReport(std::string& summary_line, std::string& top_passes_line);
+  // when timing is off. The top-passes / transfers lines are empty when there are none.
+  bool TakeReport(std::string& summary_line, std::string& top_passes_line,
+                  std::string& transfers_line);
 
  private:
   struct Region {
@@ -118,6 +120,8 @@ class GpuTimer {
   uint64_t pending_span_ns_ = 0;
   uint64_t pending_frames_ = 0;
   std::unordered_map<std::string, PassAggregate> pending_passes_;
+  // EDRAM alias transfers by label (source>destination format, tile count).
+  std::unordered_map<std::string, PassAggregate> pending_transfers_;
 };
 
 inline GpuTimer& GpuTiming() {

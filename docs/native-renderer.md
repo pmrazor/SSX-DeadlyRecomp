@@ -263,6 +263,7 @@ All runtime draws target **`RT[0]` only** (0 binds to `RT[1..3]`).
 - **Key:** `(edram_base_tiles, edram_pitch_tiles, msaa_samples, host_format, scaled_width, scaled_height)` derived from `RB_SURFACE_INFO` (`dev+10368`), `RB_COLOR_INFO` (`dev+10372`), and `RB_DEPTH_INFO` (`dev+10376`).
 - **Same key:** Reuse the exact `VkImage` (preserves contents across `SetRenderTarget` switches without a clear).
 - **EDRAM tile range tracker and ownership transfers (`RenderTargetManager`):** Each bound color/depth target computes its circular 2048-tile EDRAM range `[base, base + tiles)` (`80×16` samples = 5120 bytes per tile via `GetSurfacePitchTiles`; halved X tile span at 64 bpp), and `edram_tiles_[2048]` tracks the most recent writing target per tile. When a draw, partial clear, or resolve touches tiles more recently written by a different target layout, `RenderTargetManager` classifies the overlap, logs each distinct `(src → dst)` pair once (`INFO` when handled, `WARN` when unhandled), and prints per-pair counts alongside the resolve summary at shutdown. Handled transfers (enabled by default via `--ssx_native_edram_transfers=true`) copy overlapping tile contents between host images on first use before the pass opens or resolves: color/depth 1×↔4×/2× MSAA sample remapping (including 8-bit stencil copies via bit-masked passes when stencil was written) and same-layout 32-bpp color bit-reinterpretation (`k_8_8_8_8` ↔ `k_2_10_10_10_FLOAT` etc.). Cross-pitch, color↔depth, and 64↔32 bpp overlaps are left as one-time warnings. `Resolve` also retains the direct 2:1 downsample blit (`FindNewerColorAlias`) when resolving a 4× MSAA surface written through a 1× color surface at the same base and pitch.
+- **Transfer reductions (`--ssx_native_edram_transfer_opt`, default `31`, `0` = sync every dirty tile of a target on each pass begin):** transfers are only recorded for tiles a pass or resolve can actually observe. (1) A stencil-tested draw with no color, no depth write and stencil ops / write masks that keep every value is skipped like the existing depth-test-only no-effect draws; in races the only draw on the half-res `640×360` 4× MSAA depth at base 720 is such a Hi-Stencil-style `EQUAL 1` test (`RB_DEPTHCONTROL 0x00700261`), so its full depth + 8 stencil-bit `depth_1x_to_msaa` transfer from the `1280×720` scene depth disappears. (2) When a pass begins on a color target that needs a transfer, only the tiles under the first draw's scissor are synced and claimed (`active_color_rect_`); a later draw reaching further keeps the pass if the extra tiles are clean, otherwise begins a new one. Resolves sync only the source tiles the copy reads (`min(rect, destination mip − dest point)`; races resolve a `320×180` corner of the `1280×720` `k_8_8_8_8` surface). (3) One transfer per source surface carries all its dirty rectangles, with the render area limited to their bounds and `LOAD_OP_DONT_CARE` when they cover the image. (4) Same-base color format reinterpretations (`k_8_8_8_8` ↔ `k_2_10_10_10_FLOAT`) are skipped for tiles that the pass's first draw overwrites (viewport ∩ scissor, no blending, all channels, no alpha test / alpha to coverage / pixel kill; bit 16 also allows a depth / stencil-tested first draw): the other format's bits would be garbage, so a correct title overwrites them. Bit 256 fills skipped tiles with magenta to check that: race_start (27 checkpoints) and m2_checkpoints show no magenta pixel, while the same mode with `--ssx_native_debug_tiny_viewport` (draws write nothing) turns ~93% of the screen magenta.
 - **Deferred render-pass begin:** Record `Clear`/`ClearF` requests as pending load-op clears (`LOAD_OP_CLEAR`) when no render pass is active; open the `VkRenderPass` lazily on the first `Draw*` (or execute a clear-only pass if `Resolve` arrives before any draw). Mid-pass or partial-rect clears use `vkCmdClearAttachments`.
 
 ### 4.4 Resolve (`0x823418A8`, ~40/frame)
@@ -544,6 +545,22 @@ Each milestone is independently buildable, runnable, and gated by concrete exit 
   `STORE_OP_DONT_CARE` / `LOAD_OP_DONT_CARE` need proof that EDRAM aliases never read the
   contents (not done), and on MoltenVK timestamps can only be sampled at encoder boundaries,
   so compare fps with `--ssx_native_gpu_timing` off.
+- **macOS EDRAM transfer cost (`--ssx_native_edram_transfer_opt`, default `31`):** an M1 Pro
+  race at `--ssx_resolution=1440p` measured a ~30 ms GPU frame with transfers at 8.5-9.5 ms for
+  only 3 transfers/frame (passes 13-15, resolves 4-5, unbracketed 3-5 ms; ~2 ms at 1x, ~0.2 ms
+  on an RTX 4070 at 1x): `k_8_8_8_8` → `k_2_10_10_10_FLOAT` (720 tiles, before the HDR scene
+  pass), `k_2_10_10_10_FLOAT` → `k_8_8_8_8` (672 tiles, before the `320×180` post-FX draws) and
+  the `1280×720` → `640×360` 4× MSAA depth + stencil (720 tiles, one depth and eight
+  stencil-bit per-sample draws). The fourth per-frame pair, `color_1x_to_msaa` on a resolve, is
+  the direct 2:1 downsample blit (`FindNewerColorAlias`), not a transfer. With the reductions
+  above a race frame keeps one 4-tile transfer (the `320×180` draw's partially covered last tile
+  row): per-label `--ssx_native_gpu_timing` (`top transfers` line) on an RTX 4070 at 1x showed
+  the depth + stencil transfer at 0.133 of 0.18 ms. Windows race_start (RTX 4070, median of the
+  race seconds): 1x transfers 0.17 → 0.004 ms/frame, GPU frame 3.09 → 2.84 ms (CPU-bound,
+  ~198 fps both); 2160p transfers 1.70 → 0.004 ms, GPU frame 16.27 → 14.44 ms, 61.0 → 68.7 fps.
+  Mac A/B: `--ssx_native_edram_transfer_opt=0` vs the default, both with
+  `--ssx_native_gpu_timing=true --ssx_native_perf_stats=true` (perf line `edram xfer/f
+  tiles/f`).
 - **Exit criteria:**
   1. **Windows Vulkan:** Locked 120 fps at 1× and ≥100 fps (target 120 fps) at 2× QHD in races.
   2. **macOS Apple Silicon (MoltenVK):** ≥2× frame-rate improvement over `rexgpu-xenos` at 1× (target locked 60+ fps in races) and clean 2× scaling with zero visual regressions vs M3.

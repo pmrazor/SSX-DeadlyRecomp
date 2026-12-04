@@ -287,6 +287,10 @@ void GpuTimer::Collect(uint32_t slot) {
       aggregate.ns += ns;
       ++aggregate.count;
       aggregate.draws += region.draw_count;
+    } else if (region.category == GpuCategory::kTransfer && !region.label.empty()) {
+      PassAggregate& aggregate = pending_transfers_[region.label];
+      aggregate.ns += ns;
+      ++aggregate.count;
     }
   }
 
@@ -300,8 +304,10 @@ void GpuTimer::CollectAll() {
   }
 }
 
-bool GpuTimer::TakeReport(std::string& summary_line, std::string& top_passes_line) {
+bool GpuTimer::TakeReport(std::string& summary_line, std::string& top_passes_line,
+                          std::string& transfers_line) {
   top_passes_line.clear();
+  transfers_line.clear();
   if (!enabled_) {
     return false;
   }
@@ -356,11 +362,34 @@ bool GpuTimer::TakeReport(std::string& summary_line, std::string& top_passes_lin
     }
   }
 
+  if (!pending_transfers_.empty()) {
+    std::vector<std::pair<const std::string*, const PassAggregate*>> sorted;
+    sorted.reserve(pending_transfers_.size());
+    for (const auto& entry : pending_transfers_) {
+      sorted.emplace_back(&entry.first, &entry.second);
+    }
+    std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
+      if (a.second->ns != b.second->ns) {
+        return a.second->ns > b.second->ns;
+      }
+      return *a.first < *b.first;
+    });
+    const size_t count = std::min(sorted.size(), kTopTransferLabels);
+    transfers_line = "NativeRenderer gpu: top transfers:";
+    for (size_t i = 0; i < count; ++i) {
+      const PassAggregate& aggregate = *sorted[i].second;
+      transfers_line += fmt::format(" [{}]={:.3f} ms/f (n={:.2f}/f)", *sorted[i].first,
+                                    double(aggregate.ns) * 1e-6 / frames,
+                                    double(aggregate.count) / frames);
+    }
+  }
+
   pending_ns_.fill(0);
   pending_count_.fill(0);
   pending_span_ns_ = 0;
   pending_frames_ = 0;
   pending_passes_.clear();
+  pending_transfers_.clear();
   return true;
 }
 
