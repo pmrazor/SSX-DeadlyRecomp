@@ -23,3 +23,6 @@
 
 # Local research notes (contain local paths)
 /research/
+
+# Local NVIDIA DLSS SDK checkout (proprietary binaries, never commit)
+/DLSS/
