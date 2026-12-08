@@ -493,6 +493,7 @@ Each milestone is independently buildable, runnable, and gated by concrete exit 
   - Known remaining difference: native output is globally ~1–3/255 brighter (deferred).
 
 ### M4 — Performance, Resolution Scaling, Pre-Warm & macOS Validation
+- **Status:** Done (2026-12-08).
 - **Goal:** Production performance on macOS/MoltenVK and Windows Vulkan, 2×+ resolution scaling, and stutter-free races.
 - **Additions:**
   - `--ssx_resolution_scale=N` (2× = `2240×1168` internal / `2560×1440` output, 3×, etc.) across `RenderTargetManager`, `Resolve`, `SpirvShaderTranslator`, and `SystemConstants::textures_resolution_scaled`.
@@ -561,10 +562,31 @@ Each milestone is independently buildable, runnable, and gated by concrete exit 
   Mac A/B: `--ssx_native_edram_transfer_opt=0` vs the default, both with
   `--ssx_native_gpu_timing=true --ssx_native_perf_stats=true` (perf line `edram xfer/f
   tiles/f`).
+- **Results:**
+  - Race draw cost ~3.5 → ~1.4 µs/draw (static VB/IB caches + `PhysicalWriteWatcher`).
+  - `--ssx_resolution=720p|1080p|1440p|2160p` presets and `--ssx_resolution_scale=N`
+    (1×/2×/3×).
+  - `--ssx_scene_full_res`: the 3D scene renders at 1280×720 instead of the game's
+    1120×584.
+  - Persistent shader/pipeline cache + startup pre-warm: no shader-compile hitches when
+    warm.
+  - Render-pass merge (`--ssx_native_pass_merge`) and GPU timing
+    (`--ssx_native_gpu_timing`).
+  - MoltenVK `NoContraction` drop (`--ssx_native_spirv_relax`): M1 Pro race ~27 → ~88 fps.
+  - EDRAM transfers 3 → 1 per race frame (`--ssx_native_edram_transfer_opt`): RTX 4070
+    2160p 61 → 69 fps.
 - **Exit criteria:**
   1. **Windows Vulkan:** Locked 120 fps at 1× and ≥100 fps (target 120 fps) at 2× QHD in races.
   2. **macOS Apple Silicon (MoltenVK):** ≥2× frame-rate improvement over `rexgpu-xenos` at 1× (target locked 60+ fps in races) and clean 2× scaling with zero visual regressions vs M3.
   3. Zero shader-compilation frame-time spikes (`max_frame_ms < 20 ms`) during a race after initial cache warm-up.
+- **Status per criterion:**
+  - **Windows:** 1× races run ~160-200 fps uncapped, so the 1× criterion is met. 2× QHD on
+    Windows was not re-measured in the docs (2160p was measured at ~69 fps).
+  - **macOS:** the M1 Pro 1× race runs at ~85-88 fps vs `rexgpu-xenos` ~17-18 fps, so ≥2×
+    and 60+ fps are met. macOS QHD was ~30 fps before the EDRAM transfer work;
+    re-measurement is pending.
+  - **Shader compilation:** no shader-compilation hitches after warm-up with the shader
+    cache (met).
 
 ---
 

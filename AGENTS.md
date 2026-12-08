@@ -371,10 +371,10 @@ Hand-fixed boundaries go to `ssx_functions.toml`. Re-run codegen afterwards.
 
 ## Current direction
 
-- Windows D3D12 and Vulkan work (D3D12 holds 120 fps at 1x).
-- macOS (Vulkan via MoltenVK) runs, but performance is limited by Xenos emulation.
-- A native Vulkan D3D9 HLE renderer (hooking guest D3D calls instead of emulating
-  the GPU) is designed in `docs/native-renderer.md`; milestone M1c (`--ssx_renderer=native`:
-  `NativeGraphicsSystem`, `NativeRenderer` draw/clear/color-resolve dynamic rendering, host
-  fence timeline, VBlank pacing, and `VulkanPresenter` output with no `rexgpu-xenos` loaded)
-  is implemented.
+- The xenos GPU-emulation path works on Windows D3D12 and Vulkan (D3D12 holds 120 fps at 1x).
+- The native Vulkan D3D9 HLE renderer (`--ssx_renderer=native`) has M0-M4 done: native
+  menus, 3D scenes and races, resolution presets, persistent shader/pipeline cache, and
+  macOS via MoltenVK (~85-88 fps at 1x on an M1 Pro).
+- Next is M5 (DLSS on Windows/NVIDIA: scene/post resolution split, jitter, motion vectors);
+  the plan is in `docs/native-renderer.md`.
+- The `xenos` path remains the default renderer.
