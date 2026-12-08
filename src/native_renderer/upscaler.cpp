@@ -8,6 +8,19 @@
 
 #include "native_renderer/vk_extra_functions.h"
 
+REXCVAR_DEFINE_STRING(
+    ssx_native_upscaler, "auto", "SSX",
+    "Native renderer: scene-to-output upscaler when --ssx_native_scene_scale splits scene and "
+    "post resolutions (auto|bilinear|dlss; auto uses DLSS when compiled and available, else "
+    "bilinear). Init-only.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+REXCVAR_DEFINE_STRING(
+    ssx_native_dlss_preset, "default", "SSX",
+    "Native renderer: DLSS Super Resolution render preset hint (default|j|k|l|m; default lets NGX "
+    "pick the recommended transformer preset for each quality mode). Init-only.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace ssx::native {
 
 namespace {
@@ -58,7 +71,7 @@ void BilinearUpscaler::Shutdown() {
   cached_linear_supported_ = false;
 }
 
-bool BilinearUpscaler::Execute(const UpscaleInputs& inputs) {
+bool BilinearUpscaler::Execute(UpscaleInputs& inputs) {
   if (!vulkan_device_ || inputs.cmd == VK_NULL_HANDLE || inputs.color_in == VK_NULL_HANDLE ||
       inputs.color_out == VK_NULL_HANDLE || inputs.input_extent.width == 0 ||
       inputs.input_extent.height == 0 || inputs.output_extent.width == 0 ||
@@ -153,6 +166,7 @@ bool BilinearUpscaler::Execute(const UpscaleInputs& inputs) {
                                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                            0, 0, nullptr, 0, nullptr, 1, &to_read);
+  inputs.color_in_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
   return true;
 }
 

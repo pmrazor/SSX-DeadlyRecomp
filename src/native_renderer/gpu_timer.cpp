@@ -291,6 +291,10 @@ void GpuTimer::Collect(uint32_t slot) {
       PassAggregate& aggregate = pending_transfers_[region.label];
       aggregate.ns += ns;
       ++aggregate.count;
+    } else if (region.category == GpuCategory::kUpscale && !region.label.empty()) {
+      PassAggregate& aggregate = pending_upscales_[region.label];
+      aggregate.ns += ns;
+      ++aggregate.count;
     }
   }
 
@@ -326,11 +330,29 @@ bool GpuTimer::TakeReport(std::string& summary_line, std::string& top_passes_lin
   const double other_ms = std::max(span_ms - bracketed_ms, 0.0);
   const double pass_count =
       category_count(GpuCategory::kDrawPass) + category_count(GpuCategory::kClearPass);
-  const std::string upscale_part =
-      pending_count_[size_t(GpuCategory::kUpscale)] > 0
-          ? fmt::format("upscale={:.2f} (N={:.1f}) ", category_ms(GpuCategory::kUpscale),
-                        category_count(GpuCategory::kUpscale))
-          : std::string();
+  std::string upscale_part;
+  if (pending_count_[size_t(GpuCategory::kUpscale)] > 0) {
+    std::string detail;
+    if (!pending_upscales_.empty()) {
+      std::vector<std::pair<const std::string*, const PassAggregate*>> sorted_up;
+      sorted_up.reserve(pending_upscales_.size());
+      for (const auto& entry : pending_upscales_) {
+        sorted_up.emplace_back(&entry.first, &entry.second);
+      }
+      std::sort(sorted_up.begin(), sorted_up.end(), [](const auto& a, const auto& b) {
+        if (a.second->ns != b.second->ns) {
+          return a.second->ns > b.second->ns;
+        }
+        return *a.first < *b.first;
+      });
+      for (const auto& entry : sorted_up) {
+        detail += fmt::format(" {}={:.2f}", *entry.first, double(entry.second->ns) * 1e-6 / frames);
+      }
+    }
+    upscale_part = fmt::format("upscale={:.2f} (N={:.1f}{}) ",
+                               category_ms(GpuCategory::kUpscale),
+                               category_count(GpuCategory::kUpscale), detail);
+  }
   summary_line = fmt::format(
       "NativeRenderer gpu: frame={:.2f} ms passes={:.2f} (N={:.1f}) resolves={:.2f} (N={:.1f}) "
       "transfers={:.2f} (N={:.1f}) texload={:.2f} (N={:.1f}) present={:.2f} (N={:.1f}) "
@@ -395,6 +417,7 @@ bool GpuTimer::TakeReport(std::string& summary_line, std::string& top_passes_lin
   pending_frames_ = 0;
   pending_passes_.clear();
   pending_transfers_.clear();
+  pending_upscales_.clear();
   return true;
 }
 

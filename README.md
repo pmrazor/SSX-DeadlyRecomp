@@ -45,12 +45,13 @@ hooked and rendered directly with Vulkan. The goal is much better performance
 | M2 3D scenes in menus | Done |
 | M3 races (post-processing, resolves, snow-trail volume) | Done (a full race runs natively; output is ~1-3/255 brighter than xenos) |
 | M4 performance, resolution scaling and macOS validation | Done (races ~160-200 fps at 1x on an RTX 4070, 2160p ~69 fps; M1 Pro ~85-88 fps at 1x; resolution presets, full-res 3D scene, shader/pipeline cache) |
-| M5 DLSS (Windows/NVIDIA: scene/post resolution split, jitter, motion vectors) | Next |
+| M5 DLSS (Windows/NVIDIA: scene/post resolution split, DLSS Super Resolution, jitter, camera motion vectors) | P0 + P1 done (scene/post split, DLSS backend, Halton jitter, camera motion vectors; 2160p with `--ssx_native_scene_scale=2` and DLSS ~70 fps on an RTX 4070). P2 per-object MVs / P3 polish planned |
 
 Native mode renders the whole game on Windows (races at ~160-200 fps uncapped at 1x on an
 RTX 4070, ~69 fps at 2160p) and runs natively on macOS Apple Silicon (M1 Pro ~85-88 fps at
 1x), with `--ssx_resolution=720p|1080p|1440p|2160p` presets and a full-res 3D scene.
-M0-M4 are done; next is M5 (DLSS: scene/post resolution split, jitter, motion vectors). The
+M0-M4 are done; M5 (DLSS) has P0 + P1 done (scene/post resolution split, DLSS, jitter,
+camera motion vectors) with per-object motion vectors (P2) next. The
 `xenos` path remains the default.
 
 Why it is feasible: the game uses a clean, statically linked `d3d9` layer, and
@@ -98,6 +99,14 @@ re-implemented on the host and verified byte-for-byte against the game.
    cmake --preset win-amd64-release
    cmake --build out/build/win-amd64-release
    ```
+   Optional Windows x64 NVIDIA DLSS Super Resolution support: clone
+   [NVIDIA/DLSS](https://github.com/NVIDIA/DLSS) locally (outside tracked paths)
+   and add `-DSSX_DLSS_SDK_DIR=<path to DLSS SDK>` when configuring. CMake links
+   NGX dynamically (`nvsdk_ngx_d.lib`) and copies `nvngx_dlss.dll` next to
+   `ssx.exe` as a post-build step; if redistributing builds with DLSS enabled,
+   `nvngx_dlss.dll` must ship alongside `ssx.exe` and comply with NVIDIA's DLSS
+   SDK license. When `SSX_DLSS_SDK_DIR` is unset (or on macOS/Linux), DLSS is
+   compiled out and `--ssx_native_scene_scale` uses the bilinear upscaler.
 4. Copy the SDK's runtime DLLs (`rexruntime.dll`, `rexgpu-xenos.dll`,
    `TracyClient.dll`) next to `ssx.exe` if the build didn't. If the SDK was
    configured with `-DREXGLUE_ENABLE_FIDELITYFX=ON`, `amd_fidelityfx_dx12.dll`
@@ -142,7 +151,9 @@ An FPS counter is drawn in the top-left corner (`--ssx_show_fps=false` hides it)
 | `--ssx_renderer=xenos\|native` | Renderer backend: `xenos` (default GPU emulation plugin) or `native` (experimental Vulkan D3D9 HLE renderer, M1) |
 | `--ssx_resolution=720p\|1080p\|1440p\|2160p` | In `--ssx_renderer=native` mode, output resolution preset (default `720p`): `720p` = 1x (1280x720), `1440p` = 2x (2560x1440), `2160p` = 3x (3840x2160), `1080p` = render at 2x (2560x1440) and downscale to 1920x1080 for presentation (supersampling); overridden when `--ssx_resolution_scale` is explicitly set |
 | `--ssx_resolution_scale=1\|2\|3` | In `--ssx_renderer=native` mode, integer internal resolution scale (`1`, `2`, `3`; default `1`). When explicitly set, takes precedence over `--ssx_resolution` |
-| `--ssx_native_scene_scale=0\|1\|2\|3` | In `--ssx_renderer=native` mode, init-only internal resolution scale for 3D scene render targets (`0` = same as output scale = default, `1` = 720p, `2` = 1440p, `3` = 2160p; clamped below output scale). Post-FX, composite, and HUD/UI remain at the output scale and the finished 3D scene is upscaled before post-FX (M5 P0 bilinear placeholder) |
+| `--ssx_native_scene_scale=0\|1\|2\|3` | In `--ssx_renderer=native` mode, init-only internal resolution scale for 3D scene render targets (`0` = same as output scale = default, `1` = 720p, `2` = 1440p, `3` = 2160p; clamped below output scale). Post-FX, composite, and HUD/UI remain at the output scale and the finished 3D scene is upscaled before post-FX |
+| `--ssx_native_upscaler=auto\|bilinear\|dlss` | In `--ssx_renderer=native` mode, init-only scene-to-output upscaler when `--ssx_native_scene_scale` splits scene and post resolutions (`auto` = DLSS when compiled in and supported at runtime, else bilinear). DLSS picks its quality mode from the scene/output ratio, jitters 3D scene draws (Halton 2,3) and gets camera motion vectors; if NGX feature creation fails it falls back to bilinear without jitter |
+| `--ssx_native_dlss_preset=default\|j\|k\|l\|m` | In `--ssx_renderer=native` mode, init-only DLSS render preset hint (`default` lets NGX choose the recommended transformer preset per quality mode) |
 | `--ssx_scene_full_res` | Guest-code patch (both renderers): render the 3D scene at the full 1280x720 output size instead of the game's 1120x584 (remaps `sub_82FB6120` mode 4 to mode 1), so post-FX starts from the full resolution rather than an upscale; costs more EDRAM/GPU (default `true`; set `false` to keep the game's 1120x584 scene) |
 | `--ssx_native_anisotropic_override=N` | In `--ssx_renderer=native` mode, forced anisotropic filtering for mipmapped bilinear/trilinear textures, matching the SDK's `anisotropic_override` used by the xenos renderer (`-1` = game setting, `0` = off, `1`..`5` = 1x..16x; default `3` = 4x like xenos) |
 | `--ssx_native_draws=false` | In `--ssx_renderer=native` mode, skip recording guest draws and clears (M0 clear-only fallback) |
@@ -300,6 +311,9 @@ to the exe.
 - Shader translation built as a standalone `rexshader` static library
   (`rex::shader`): Xenos shader/ucode/draw translation (`SpirvShaderTranslator`)
   and Vulkan SPIR-V / texture format helpers, linked by the native renderer
+- Vulkan: optional static hooks on `VulkanInstance` and `VulkanDevice` to inject
+  extra instance/device extensions and device features (used on Windows when
+  DLSS/NGX is enabled; empty by default)
 - Optional diagnostics listed above
 
 ### Regenerating `ssx_datarefs.toml`
@@ -331,7 +345,8 @@ SSX(2012, Xbox 360)를 rexglue-sdk로 정적 리컴파일한 Windows 네이티�
    성능/해상도/macOS 검증)를 완료했고, 해상도 프리셋
    (`--ssx_resolution=720p|1080p|1440p|2160p`)과 전체 해상도 3D 장면,
    셰이더/파이프라인 캐시를 지원합니다. macOS(Apple Silicon)에서도 네이티브로
-   동작하며 M1 Pro 1x 레이스에서 약 85~88fps입니다. 다음은 M5(DLSS)입니다.
+   동작하며 M1 Pro 1x 레이스에서 약 85~88fps입니다. M5(DLSS)는 P0+P1(장면/후처리
+   해상도 분리, DLSS, 지터, 카메라 모션 벡터)을 마쳤고 다음은 P2(객체별 모션 벡터)입니다.
    기본값은 xenos 경로입니다.
 
 - `play_1x_120fps.bat`: 기본 해상도, 120fps 안정

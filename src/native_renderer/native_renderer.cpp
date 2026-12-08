@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <bit>
+#include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -16,7 +18,9 @@
 #include <rex/memory/utils.h>
 #include <rex/ui/vulkan/util.h>
 
+#include "native_renderer/dlss_upscaler.h"
 #include "native_renderer/gpu_timer.h"
+#include "native_renderer/motion_vector_shaders.h"
 #include "native_renderer/native_graphics_system.h"
 #include "native_renderer/shader_manager.h"
 #include "native_renderer/shader_storage.h"
@@ -206,6 +210,29 @@ struct PresentPushConstants {
 };
 static_assert(sizeof(PresentPushConstants) == 32);
 
+float Halton(uint32_t index, uint32_t base) noexcept {
+  float f = 1.0f;
+  float r = 0.0f;
+  while (index > 0u) {
+    f /= float(base);
+    r += f * float(index % base);
+    index /= base;
+  }
+  return r;
+}
+
+std::string NormalizeUpscalerMode(const std::string& raw) {
+  std::string v = raw;
+  for (char& c : v) {
+    c = char(std::tolower(static_cast<unsigned char>(c)));
+  }
+  if (v.empty() || v == "auto" || v == "bilinear" || v == "dlss") {
+    return v.empty() ? std::string("auto") : v;
+  }
+  REXLOG_WARN("NativeRenderer: unknown --ssx_native_upscaler='{}', using 'auto'", raw);
+  return "auto";
+}
+
 // Solid cobalt-blue fallback so frames without a frontbuffer resolve are
 // unmistakably distinct from an uninitialized / black window border.
 constexpr float kFallbackClearColor[4] = {0.10f, 0.24f, 0.48f, 1.0f};
@@ -319,6 +346,19 @@ bool NativeRenderer::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devi
 
   const uint32_t requested_scene_scale =
       uint32_t(std::clamp(REXCVAR_GET(ssx_native_scene_scale), 0, 3));
+  jitter_phase_count_ = 8u;
+  jitter_frame_index_ = 0u;
+  frame_jitter_x_ = 0.0f;
+  frame_jitter_y_ = 0.0f;
+  scene_mip_lod_bias_q8_ = 0u;
+  scene_host_extent_ = {1280u, 720u};
+  has_frame_scene_vp_ = false;
+  has_frame_scene_vp_fallback_ = false;
+  has_prev_scene_vp_ = false;
+  prev_scene_extent_ = {0u, 0u};
+  had_scene_last_frame_ = false;
+  ran_upscale_this_frame_ = false;
+
   if (requested_scene_scale == 0u || requested_scene_scale >= render_scale_) {
     scene_scale_ = render_scale_;
     scene_split_active_ = false;
@@ -331,14 +371,42 @@ bool NativeRenderer::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devi
   } else {
     scene_scale_ = requested_scene_scale;
     scene_split_active_ = true;
-    upscaler_ = std::make_unique<BilinearUpscaler>();
-    if (!upscaler_->Initialize(vulkan_device_)) {
-      REXLOG_ERROR("NativeRenderer: Failed to initialize upscaler; scene split disabled");
-      upscaler_.reset();
-      scene_scale_ = render_scale_;
-      scene_split_active_ = false;
+    scene_host_extent_ = {1280u * scene_scale_, 720u * scene_scale_};
+
+    const std::string mode = NormalizeUpscalerMode(REXCVAR_GET(ssx_native_upscaler));
+    if (mode != "bilinear") {
+      if (IsDlssCompiledIn()) {
+        std::unique_ptr<Upscaler> candidate = CreateDlssUpscaler();
+        if (candidate && candidate->Initialize(vulkan_device_)) {
+          upscaler_ = std::move(candidate);
+        }
+      } else if (mode == "dlss") {
+        REXLOG_WARN(
+            "NativeRenderer: --ssx_native_upscaler=dlss requested, but this binary was built "
+            "without SSX_DLSS_SDK_DIR; falling back to bilinear");
+      }
+    }
+    if (!upscaler_) {
+      upscaler_ = std::make_unique<BilinearUpscaler>();
+      if (!upscaler_->Initialize(vulkan_device_)) {
+        REXLOG_ERROR("NativeRenderer: Failed to initialize upscaler; scene split disabled");
+        upscaler_.reset();
+        scene_scale_ = render_scale_;
+        scene_split_active_ = false;
+      }
     }
   }
+  if (scene_split_active_ && upscaler_ && upscaler_->WantsTemporalInputs()) {
+    const double ratio = double(render_scale_) / double(scene_scale_);
+    jitter_phase_count_ = std::max(8u, uint32_t(std::lround(8.0 * ratio * ratio)));
+    // Per DLSS Programming Guide §3.5: lodBias = log2(RenderRes / DisplayRes) - 1.0 (in 1/8 steps).
+    const double lod_bias = std::log2(double(scene_scale_) / double(render_scale_)) - 1.0;
+    scene_mip_lod_bias_q8_ = uint32_t(std::clamp(std::lround(-lod_bias * 8.0), 0l, 63l));
+    if (!CreateCameraMvResourcesLocked()) {
+      REXLOG_WARN("NativeRenderer: camera MV compute init failed; temporal upscaler will run without MVs");
+    }
+  }
+  UpdateFrameJitterLocked();
   frame_phase_ = FramePhase::kPreScene;
   seen_hdr_in_frame_ = false;
   has_pending_scene_color_ = false;
@@ -591,6 +659,145 @@ bool NativeRenderer::CreatePresentPipeline() {
   return true;
 }
 
+bool NativeRenderer::CreateCameraMvResourcesLocked() {
+  if (mv_pipeline_ != VK_NULL_HANDLE) {
+    return true;
+  }
+  const auto& dfn = vulkan_device_->functions();
+  const VkDevice device = vulkan_device_->device();
+  std::array<VkDescriptorSetLayoutBinding, 2> bindings{};
+  bindings[0].binding = 0;
+  bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+  bindings[0].descriptorCount = 1;
+  bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+  bindings[1].binding = 1;
+  bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+  bindings[1].descriptorCount = 1;
+  bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+  VkDescriptorSetLayoutCreateInfo set_info{};
+  set_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+  set_info.bindingCount = uint32_t(bindings.size());
+  set_info.pBindings = bindings.data();
+  if (dfn.vkCreateDescriptorSetLayout(device, &set_info, nullptr, &mv_set_layout_) != VK_SUCCESS) {
+    REXLOG_ERROR("NativeRenderer: Failed to create camera MV descriptor set layout");
+    return false;
+  }
+  VkPushConstantRange push{};
+  push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+  push.size = sizeof(CameraMvPushConstants);
+  VkPipelineLayoutCreateInfo layout_info{};
+  layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+  layout_info.setLayoutCount = 1;
+  layout_info.pSetLayouts = &mv_set_layout_;
+  layout_info.pushConstantRangeCount = 1;
+  layout_info.pPushConstantRanges = &push;
+  if (dfn.vkCreatePipelineLayout(device, &layout_info, nullptr, &mv_pipeline_layout_) !=
+      VK_SUCCESS) {
+    REXLOG_ERROR("NativeRenderer: Failed to create camera MV pipeline layout");
+    return false;
+  }
+  mv_pipeline_ = rex::ui::vulkan::util::CreateComputePipeline(
+      vulkan_device_, mv_pipeline_layout_, kCameraMvCsData, sizeof(kCameraMvCsData));
+  if (mv_pipeline_ == VK_NULL_HANDLE) {
+    REXLOG_ERROR("NativeRenderer: Failed to create camera MV compute pipeline");
+    return false;
+  }
+  VkSamplerCreateInfo sampler_info{};
+  sampler_info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+  sampler_info.magFilter = VK_FILTER_NEAREST;
+  sampler_info.minFilter = VK_FILTER_NEAREST;
+  sampler_info.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+  sampler_info.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+  sampler_info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+  sampler_info.maxLod = 0.0f;
+  if (dfn.vkCreateSampler(device, &sampler_info, nullptr, &mv_sampler_) != VK_SUCCESS) {
+    REXLOG_ERROR("NativeRenderer: Failed to create camera MV depth sampler");
+    return false;
+  }
+  return true;
+}
+
+void NativeRenderer::DestroyCameraMvImageLocked() {
+  if (!vulkan_device_) {
+    return;
+  }
+  const auto& dfn = vulkan_device_->functions();
+  const VkDevice device = vulkan_device_->device();
+  rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyImageView, device, mv_view_);
+  rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyImage, device, mv_image_);
+  rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device, mv_memory_);
+  mv_extent_ = {0u, 0u};
+  mv_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+}
+
+bool NativeRenderer::EnsureCameraMvImageLocked(VkExtent2D extent) {
+  if (!vulkan_device_ || extent.width == 0 || extent.height == 0) {
+    return false;
+  }
+  if (mv_image_ != VK_NULL_HANDLE && mv_extent_.width == extent.width &&
+      mv_extent_.height == extent.height) {
+    return true;
+  }
+  if (mv_image_ != VK_NULL_HANDLE) {
+    if (submission_tracker_) {
+      submission_tracker_->AwaitAllSubmissionsCompletion();
+    }
+    DestroyCameraMvImageLocked();
+  }
+  VkImageCreateInfo info{};
+  info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+  info.imageType = VK_IMAGE_TYPE_2D;
+  info.format = VK_FORMAT_R16G16_SFLOAT;
+  info.extent = {extent.width, extent.height, 1u};
+  info.mipLevels = 1;
+  info.arrayLayers = 1;
+  info.samples = VK_SAMPLE_COUNT_1_BIT;
+  info.tiling = VK_IMAGE_TILING_OPTIMAL;
+  info.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+  info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  if (!rex::ui::vulkan::util::CreateDedicatedAllocationImage(
+          vulkan_device_, info, rex::ui::vulkan::util::MemoryPurpose::kDeviceLocal, mv_image_,
+          mv_memory_)) {
+    REXLOG_ERROR("NativeRenderer: Failed to allocate camera MV image ({}x{})", extent.width,
+                 extent.height);
+    DestroyCameraMvImageLocked();
+    return false;
+  }
+  VkImageViewCreateInfo view_info{};
+  view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+  view_info.image = mv_image_;
+  view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+  view_info.format = VK_FORMAT_R16G16_SFLOAT;
+  view_info.subresourceRange =
+      rex::ui::vulkan::util::InitializeSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT);
+  if (vulkan_device_->functions().vkCreateImageView(vulkan_device_->device(), &view_info, nullptr,
+                                                    &mv_view_) != VK_SUCCESS) {
+    REXLOG_ERROR("NativeRenderer: Failed to create camera MV image view");
+    DestroyCameraMvImageLocked();
+    return false;
+  }
+  mv_extent_ = extent;
+  mv_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+  return true;
+}
+
+void NativeRenderer::UpdateFrameJitterLocked() {
+  // Jitter and the scene mip LOD bias only pay off when the upscaler can accumulate history.
+  // Scenes without a capturable camera ViewProj (title menus, the World Tour globe) reset the
+  // history every frame, so they are rendered unjittered and unbiased; the first frame after the
+  // camera becomes known is unjittered too (it resets anyway).
+  temporal_active_ = scene_split_active_ && upscaler_ && upscaler_->WantsTemporalInputs() &&
+                     has_prev_scene_vp_;
+  if (temporal_active_ && jitter_phase_count_ > 0u) {
+    const uint32_t phase = (jitter_frame_index_ % jitter_phase_count_) + 1u;
+    frame_jitter_x_ = Halton(phase, 2u) - 0.5f;
+    frame_jitter_y_ = Halton(phase, 3u) - 0.5f;
+  } else {
+    frame_jitter_x_ = 0.0f;
+    frame_jitter_y_ = 0.0f;
+  }
+}
+
 void NativeRenderer::InitializeShaderStorage(const std::filesystem::path& cache_root) {
   std::lock_guard lock(gpu_mutex_);
   if (!initialized_ || !pipeline_cache_) {
@@ -698,6 +905,13 @@ void NativeRenderer::Shutdown() {
                                               present_pipeline_layout_);
   rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyDescriptorSetLayout, device,
                                               present_set_layout_);
+  DestroyCameraMvImageLocked();
+  rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroySampler, device, mv_sampler_);
+  rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device, mv_pipeline_);
+  rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout, device,
+                                              mv_pipeline_layout_);
+  rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyDescriptorSetLayout, device,
+                                              mv_set_layout_);
   for (SubmissionSlot& slot : slots_) {
     rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyDescriptorPool, device,
                                                 slot.transient_pool);
@@ -1943,6 +2157,16 @@ void NativeRenderer::Swap(uint8_t* base, uint32_t dev, uint32_t frontbuffer) {
   pending_scene_color_base_ = 0;
   has_scene_depth_ = false;
   last_scene_depth_rt_ = nullptr;
+  if (!ran_upscale_this_frame_) {
+    had_scene_last_frame_ = false;
+    has_prev_scene_vp_ = false;
+  } else {
+    ++jitter_frame_index_;
+  }
+  ran_upscale_this_frame_ = false;
+  has_frame_scene_vp_ = false;
+  has_frame_scene_vp_fallback_ = false;
+  UpdateFrameJitterLocked();
   // --ssx_native_gpu_timing reports once per second independently of
   // --ssx_native_perf_stats. Averages are over collected submissions, so the
   // few frames still in flight in other slots do not skew the result.
@@ -1986,6 +2210,14 @@ void NativeRenderer::Swap(uint8_t* base, uint32_t dev, uint32_t frontbuffer) {
         pipeline_cache_ ? pipeline_cache_->pipeline_count() : 0,
         render_target_manager_ ? render_target_manager_->count() : 0,
         buffer_manager_ ? (buffer_manager_->high_watermark() >> 10) : 0);
+    if (scene_split_active_) {
+      REXLOG_INFO(
+          "NativeRenderer: upscaler={} upscales={} upscale_failures={} resets={} (no_vp={} "
+          "no_history={} cut={}) jittered_draws={}",
+          upscaler_ ? upscaler_->Name() : "none", stats_.upscales, stats_.upscale_failures,
+          stats_.upscale_resets, stats_.upscale_resets_no_vp, stats_.upscale_resets_no_history,
+          stats_.upscale_resets_cut, stats_.jittered_draws);
+    }
   }
 }
 
@@ -2205,9 +2437,12 @@ void NativeRenderer::LogSummary() const {
         inline_vs_const_syncs_.load(std::memory_order_relaxed),
         inline_ps_const_syncs_.load(std::memory_order_relaxed));
     if (scene_split_active_) {
-      REXLOG_INFO("  scene/post split: {}x -> {}x ({}) upscales={} upscale_failures={}",
-                  scene_scale_, render_scale_, upscaler_ ? upscaler_->Name() : "none",
-                  stats_.upscales, stats_.upscale_failures);
+      REXLOG_INFO(
+          "  scene/post split: {}x -> {}x ({}) upscales={} upscale_failures={} resets={} "
+          "mip_lod_bias={:.3f}",
+          scene_scale_, render_scale_, upscaler_ ? upscaler_->Name() : "none", stats_.upscales,
+          stats_.upscale_failures, stats_.upscale_resets,
+          -float(scene_mip_lod_bias_q8_) * 0.125f);
     }
     for (size_t i = 0; i < stats_.prim_counts.size(); ++i) {
       if (stats_.prim_counts[i]) {

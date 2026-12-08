@@ -10,6 +10,25 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(generated/rexglue.cmake)
 
+set(SSX_DLSS_SDK_DIR "" CACHE PATH
+    "Optional path to a local NVIDIA DLSS SDK checkout (Windows x64 only; empty disables DLSS)")
+set(SSX_ENABLE_DLSS OFF)
+if(SSX_DLSS_SDK_DIR)
+    if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+        if(NOT EXISTS "${SSX_DLSS_SDK_DIR}/include/nvsdk_ngx_vk.h" OR
+           NOT EXISTS "${SSX_DLSS_SDK_DIR}/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib" OR
+           NOT EXISTS "${SSX_DLSS_SDK_DIR}/lib/Windows_x86_64/rel/nvngx_dlss.dll")
+            message(FATAL_ERROR
+                "SSX_DLSS_SDK_DIR ('${SSX_DLSS_SDK_DIR}') is missing required DLSS SDK files "
+                "(include/nvsdk_ngx_vk.h, lib/Windows_x86_64/x64/nvsdk_ngx_d.lib, "
+                "lib/Windows_x86_64/rel/nvngx_dlss.dll)")
+        endif()
+        set(SSX_ENABLE_DLSS ON)
+    else()
+        message(STATUS "SSX_DLSS_SDK_DIR ignored on non-Windows x64 platform")
+    endif()
+endif()
+
 # Sources
 set(SSX_SOURCES
     src/main.cpp
@@ -32,6 +51,9 @@ set(SSX_SOURCES
     src/native_renderer/upscaler.cpp
     src/native_renderer/d3d_hooks.cpp
 )
+if(SSX_ENABLE_DLSS)
+    list(APPEND SSX_SOURCES src/native_renderer/dlss_upscaler.cpp)
+endif()
 
 if(WIN32)
     add_executable(ssx WIN32 ${SSX_SOURCES})
@@ -41,6 +63,20 @@ endif()
 
 rexglue_setup_target(ssx GPU_PLUGINS xenos)
 target_link_libraries(ssx PRIVATE rex::shader)
+
+if(SSX_ENABLE_DLSS)
+    set(SSX_NGX_LIB_DIR "${SSX_DLSS_SDK_DIR}/lib/Windows_x86_64/x64")
+    target_compile_definitions(ssx PRIVATE SSX_HAS_DLSS=1)
+    target_include_directories(ssx PRIVATE "${SSX_DLSS_SDK_DIR}/include")
+    target_link_libraries(ssx PRIVATE
+        $<$<CONFIG:Debug>:${SSX_NGX_LIB_DIR}/nvsdk_ngx_d_dbg.lib>
+        $<$<NOT:$<CONFIG:Debug>>:${SSX_NGX_LIB_DIR}/nvsdk_ngx_d.lib>)
+    add_custom_command(TARGET ssx POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${SSX_DLSS_SDK_DIR}/lib/Windows_x86_64/rel/nvngx_dlss.dll"
+            "$<TARGET_FILE_DIR:ssx>/nvngx_dlss.dll"
+        COMMENT "Copying nvngx_dlss.dll next to ssx.exe")
+endif()
 
 # Release builds on Windows emit a PDB (line tables only) so crash offsets in
 # ssx_crash.txt can be symbolized with llvm-symbolizer.

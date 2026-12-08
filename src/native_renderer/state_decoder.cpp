@@ -191,6 +191,8 @@ void StateDecoder::BuildSystemConstants(const SystemConstantInputs& in,
     out.ndc_scale[i] = in.viewport.ndc_scale[i];
     out.ndc_offset[i] = in.viewport.ndc_offset[i];
   }
+  out.ndc_offset[0] += in.jitter_ndc_x;
+  out.ndc_offset[1] += in.jitter_ndc_y;
 
   // Point sprites (unused by the menus, kept for completeness).
   auto pa_su_point_minmax = regs.Get<reg::PA_SU_POINT_MINMAX>();

@@ -115,6 +115,12 @@ bool PipelineCache::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devic
                                uint32_t shared_memory_binding_count) {
   vulkan_device_ = vulkan_device;
   shared_memory_binding_count_ = shared_memory_binding_count;
+  {
+    VkPhysicalDeviceProperties phys_props{};
+    vulkan_device_->vulkan_instance()->functions().vkGetPhysicalDeviceProperties(
+        vulkan_device_->physical_device(), &phys_props);
+    max_sampler_lod_bias_ = std::max(phys_props.limits.maxSamplerLodBias, 0.0f);
+  }
   const auto& dfn = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
 
@@ -764,6 +770,7 @@ VkSampler PipelineCache::GetSampler(SamplerKey key) {
   const bool mip_base_map = ((key >> 14) & 1u) != 0u;
   const uint32_t mip_min_level = (key >> 15) & 0xFu;
   const uint32_t aniso = (key >> 19) & 7u;
+  const uint32_t neg_lod_bias_q8 = (key >> 22) & 0x3Fu;
 
   static const VkSamplerAddressMode kAddressModeMap[] = {
       VK_SAMPLER_ADDRESS_MODE_REPEAT,
@@ -793,6 +800,9 @@ VkSampler PipelineCache::GetSampler(SamplerKey key) {
   }
   info.minLod = float(mip_min_level);
   info.maxLod = mip_base_map ? info.minLod + 0.25f : VK_LOD_CLAMP_NONE;
+  if (neg_lod_bias_q8 != 0u && !mip_base_map) {
+    info.mipLodBias = -std::min(float(neg_lod_bias_q8) * 0.125f, max_sampler_lod_bias_);
+  }
   info.borderColor = border_color == uint32_t(xenos::BorderColor::k_ABGR_White)
                          ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE
                          : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;

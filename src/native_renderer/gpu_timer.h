@@ -123,6 +123,8 @@ class GpuTimer {
   std::unordered_map<std::string, PassAggregate> pending_passes_;
   // EDRAM alias transfers by label (source>destination format, tile count).
   std::unordered_map<std::string, PassAggregate> pending_transfers_;
+  // Upscale regions by label (e.g. camera_mv, dlss, bilinear).
+  std::unordered_map<std::string, PassAggregate> pending_upscales_;
 };
 
 inline GpuTimer& GpuTiming() {

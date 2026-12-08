@@ -244,7 +244,7 @@ void StageAndAccessForLayout(VkImageLayout layout, bool is_depth, VkPipelineStag
       access = VK_ACCESS_TRANSFER_WRITE_BIT;
       break;
     case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
-      stage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+      stage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
       access = VK_ACCESS_SHADER_READ_BIT;
       break;
     default:
@@ -1684,6 +1684,10 @@ void RenderTargetManager::TransitionToAttachment(RenderTarget& rt, VkCommandBuff
 
 void RenderTargetManager::TransitionToTransferSrc(RenderTarget& rt, VkCommandBuffer cmd) {
   TransitionLayout(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, cmd);
+}
+
+void RenderTargetManager::TransitionToShaderRead(RenderTarget& rt, VkCommandBuffer cmd) {
+  TransitionLayout(rt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, cmd);
 }
 
 void RenderTargetManager::LogSummary() const {

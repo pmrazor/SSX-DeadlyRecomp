@@ -36,7 +36,9 @@
 | `src/native_renderer/shader_storage.{h,cpp}` | Persistent shader/pipeline cache and startup pre-warm (`ShaderStorage`, `--ssx_native_shader_cache`, `--ssx_native_shader_cache_dir`): records translated guest ucode + modification values and created pipelines in `shaders.bin`, saves the `VkPipelineCache` as `pipelines.vkc` (device/driver/UUID-checked), re-translates and re-creates them on worker threads from `InitializeShaderStorage` before the guest starts; atomic saves every 30 s when dirty and at shutdown |
 | `src/native_renderer/vk_extra_functions.h` | Extra device-level Vulkan functions (`vkCmdCopyImage`, `vkCmdBlitImage`, `vkCmdResolveImage`, `vkCmdClearDepthStencilImage`, `vkCmdWriteTimestamp`, `vkGetQueryPoolResults`, pipeline-cache functions) |
 | `src/native_renderer/texture_manager.{h,cpp}` | Native Vulkan texture manager (`TextureManager`: Xenos fetch decode, SDK `texture_load_*` compute untiling, image cache with physical-memory write-watch invalidation of CPU-written textures (`--ssx_native_texture_watch`, `--ssx_native_texture_stats`, `--ssx_native_texture_fetch_diag`), color and depth resolve copies (incl. EDRAM-alias 2:1 sample downsample blits) with failure breakdown, scene-color staging and upscale target prep for `--ssx_native_scene_scale`, `--ssx_native_texture_dump` PNG readback test, `--ssx_native_resolve_dump` resolve readback) |
-| `src/native_renderer/upscaler.{h,cpp}` | Backend-neutral scene-to-output upscaler interface (`Upscaler`, `UpscaleInputs`, and P0 `BilinearUpscaler` placeholder used at the end-of-3D boundary when `--ssx_native_scene_scale` splits scene and post resolutions) |
+| `src/native_renderer/upscaler.{h,cpp}` | Backend-neutral scene-to-output upscaler interface (`Upscaler`, `UpscaleInputs`, `BilinearUpscaler`, `--ssx_native_upscaler`, `--ssx_native_dlss_preset`) used at the end-of-3D boundary when `--ssx_native_scene_scale` splits scene and post resolutions |
+| `src/native_renderer/dlss_upscaler.{h,cpp}` | Optional NVIDIA DLSS Super Resolution NGX Vulkan backend and pre-create Vulkan extension/feature hooks (`SSX_HAS_DLSS`, gated on `-DSSX_DLSS_SDK_DIR=<path>`) |
+| `src/native_renderer/motion_vector_shaders.h` | Precompiled SPIR-V compute shader (`kCameraMvCsData`) reconstructing S_in camera motion vectors (`R16G16_SFLOAT`) from scene depth and current/previous ViewProj |
 | `src/native_renderer/shader_manager.{h,cpp}` | Guest VS/PS/VDecl registry, host XDK vfetch/interpolator patcher, `SpirvShaderTranslator` SPIR-V cache, `--ssx_native_shader_test` & `--ssx_native_vs_patch_test` |
 | `src/native_renderer/d3d_hooks.{h,cpp}` | Consolidated guest D3D9 hooks shared between `--ssx_renderer=native`, `--ssx_native_vs_patch_test`, and `--ssx_d3d_trace` |
 | `src/d3d_trace.h`, `src/d3d_trace.cpp` | Optional runtime D3D9 call trace (`--ssx_d3d_trace`, writes `ssx_d3d_trace.txt`) |
@@ -46,7 +48,7 @@
 | `src/auto_driver.{h,cpp}`, `src/png_writer.h` | In-process automation (`AutoRunner`, `--ssx_auto_*` cvars): synthetic gamepad input driver registered on the runtime's input system, script / auto-press runner, and guest-output PNG screenshots via `Presenter::CaptureGuestOutput` |
 | `docs/native-renderer.md` | Design document for the native Vulkan D3D9 HLE renderer (architecture, hooks, resources, milestones) |
 | `tools/` | `run_ssx_auto.ps1` (automated keyboard/scripted-input run with periodic and checkpoint screenshots), `tools/scripts/` (input scripts: `menu_tour.txt`, `m2_checkpoints.txt` menu checkpoints, `race_start.txt` menu-to-race checkpoints plus a hands-off ride), `compare_shots.ps1` (screenshot SSIM/diff comparison of two runs), `xexdump/` (XEX image dumper), `find_missing_funcs.py`, `build_datarefs.py`, `check_gotos.py`, scanner outputs (`missing*.txt`, `pruned.txt`) |
-| `patches/rexglue-sdk-ssx-fixes.patch` | SDK fixes, git-format-patch series (14 commits), apply with `git am` |
+| `patches/rexglue-sdk-ssx-fixes.patch` | SDK fixes, git-format-patch series (15 commits), apply with `git am` |
 | `scripts/` | Launchers: `play_1x_120fps.bat/.sh`, `play_qhd.bat` |
 | `game/` | Extracted game files (copyrighted, gitignored) |
 | `CMakeLists.txt`, `CMakePresets.json` | Build; links `rex::shader` and SDK boilerplate from `generated/rexglue.cmake` |
@@ -64,8 +66,8 @@ set up by `../rexenv.bat` (vcvars64 + LLVM + CMake + Ninja).
    Vulkan too: configure with `-DREXGLUE_USE_VULKAN=ON`.
 2. Codegen (about 4 min; needs `game/default.xex`): `rexglue codegen ssx_manifest.toml`
    (`rexglue` is in the SDK install's `bin/`). Re-run after any change to the tomls.
-3. Project: `cmake --preset win-amd64-release`, then
-   `cmake --build out/build/win-amd64-release`.
+3. Project: `cmake --preset win-amd64-release` (optionally add `-DSSX_DLSS_SDK_DIR=<path>`
+   for Windows x64 DLSS), then `cmake --build out/build/win-amd64-release`.
 4. If the build didn't, copy `rexruntime.dll`, `rexgpu-xenos.dll`, `TracyClient.dll`
    next to `ssx.exe` (plus `amd_fidelityfx_dx12.dll` if the SDK enabled FidelityFX).
 
@@ -86,7 +88,8 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
   `--ssx_resolution_scale=1|2|3` (default `1`; overrides `--ssx_resolution` when explicitly set),
   `--ssx_native_scene_scale=0|1|2|3` (default `0`, init-only; `0` = same as output scale,
   `1`..`3` = 3D scene scale when lower than output scale while post-FX, composite, and HUD/UI
-  render at the output scale),
+  render at the output scale), `--ssx_native_upscaler=auto|bilinear|dlss` (default `auto`,
+  init-only), `--ssx_native_dlss_preset=default|j|k|l|m` (default `default`, init-only),
   `--ssx_render_fps` (default 60,
   0 = uncapped), `--ssx_present_interval` (guest vblanks per flip),
   `--video_mode_refresh_rate` (240 → 120 fps), `--resolution_scale=2`,
@@ -379,6 +382,7 @@ Hand-fixed boundaries go to `ssx_functions.toml`. Re-run codegen afterwards.
 - The native Vulkan D3D9 HLE renderer (`--ssx_renderer=native`) has M0-M4 done: native
   menus, 3D scenes and races, resolution presets, persistent shader/pipeline cache, and
   macOS via MoltenVK (~85-88 fps at 1x on an M1 Pro).
-- Next is M5 (DLSS on Windows/NVIDIA: scene/post resolution split, jitter, motion vectors);
-  the plan is in `docs/native-renderer.md`.
+- M5 (DLSS on Windows/NVIDIA) has P0 + P1 done: scene/post resolution split
+  (`--ssx_native_scene_scale`), DLSS NGX backend, Halton jitter and camera motion vectors.
+  Next is P2 (per-object motion vectors); the plan is in `docs/native-renderer.md`.
 - The `xenos` path remains the default renderer.

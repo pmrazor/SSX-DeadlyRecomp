@@ -7,8 +7,13 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
+#include <rex/cvar.h>
 #include <rex/ui/vulkan/device.h>
+
+REXCVAR_DECLARE(std::string, ssx_native_upscaler);
+REXCVAR_DECLARE(std::string, ssx_native_dlss_preset);
 
 namespace ssx::native {
 
@@ -46,6 +51,8 @@ struct UpscaleInputs {
   bool reset = false;
   VkImage motion_vectors = VK_NULL_HANDLE;
   VkImageView motion_vectors_view = VK_NULL_HANDLE;
+  VkFormat motion_vectors_format = VK_FORMAT_UNDEFINED;
+  VkImageLayout motion_vectors_layout = VK_IMAGE_LAYOUT_UNDEFINED;
   VkImage reactive_mask = VK_NULL_HANDLE;
   VkImageView reactive_mask_view = VK_NULL_HANDLE;
 };
@@ -55,10 +62,12 @@ class Upscaler {
   virtual ~Upscaler() = default;
 
   virtual const char* Name() const noexcept = 0;
+  virtual bool WantsTemporalInputs() const noexcept { return false; }
   virtual bool Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_device) = 0;
   virtual void Shutdown() = 0;
-  // Must be recorded outside dynamic rendering.
-  virtual bool Execute(const UpscaleInputs& inputs) = 0;
+  // Must be recorded outside dynamic rendering. Updates input image layouts that were
+  // transitioned internally so callers can keep layout tracking accurate.
+  virtual bool Execute(UpscaleInputs& inputs) = 0;
 };
 
 class BilinearUpscaler final : public Upscaler {
@@ -66,7 +75,7 @@ class BilinearUpscaler final : public Upscaler {
   const char* Name() const noexcept override { return "bilinear"; }
   bool Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_device) override;
   void Shutdown() override;
-  bool Execute(const UpscaleInputs& inputs) override;
+  bool Execute(UpscaleInputs& inputs) override;
 
  private:
   const rex::ui::vulkan::VulkanDevice* vulkan_device_ = nullptr;

@@ -3971,7 +3971,12 @@ bool TextureManager::PrepareUpscale(const TextureKey& color_key, RtScale out_sca
   return true;
 }
 
-void TextureManager::FinishUpscale(const TextureKey& color_key, uint64_t submission) {
+void TextureManager::FinishUpscale(const TextureKey& color_key, uint64_t submission,
+                                   VkImageLayout color_in_final_layout) {
+  if (color_in_final_layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+      scene_staging_.image != VK_NULL_HANDLE) {
+    scene_staging_.current_layout = color_in_final_layout;
+  }
   auto it = textures_.find(color_key);
   if (it == textures_.end()) {
     return;

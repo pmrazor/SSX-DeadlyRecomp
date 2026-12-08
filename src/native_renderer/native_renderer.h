@@ -285,6 +285,10 @@ class NativeRenderer {
   bool CreateSubmissionResources();
   bool CreateNullImages();
   bool CreatePresentPipeline();
+  bool CreateCameraMvResourcesLocked();
+  void DestroyCameraMvImageLocked();
+  bool EnsureCameraMvImageLocked(VkExtent2D extent);
+  void UpdateFrameJitterLocked();
   bool BeginCommandsLocked();
   bool SubmitLocked();
   // A clear whose render pass has not been begun yet (--ssx_native_pass_merge). The next
@@ -389,6 +393,37 @@ class NativeRenderer {
   bool has_scene_depth_ = false;
   TextureKey last_scene_depth_key_{};
   RenderTarget* last_scene_depth_rt_ = nullptr;
+
+  // M5 P1 temporal upscaling inputs (Halton jitter, scene mip LOD bias, camera MVs + cuts).
+  uint32_t jitter_phase_count_ = 8;
+  uint32_t jitter_frame_index_ = 0;
+  float frame_jitter_x_ = 0.0f;
+  float frame_jitter_y_ = 0.0f;
+  uint32_t scene_mip_lod_bias_q8_ = 0;
+  VkExtent2D scene_host_extent_{1280, 720};
+  bool has_frame_scene_vp_ = false;
+  bool has_frame_scene_vp_fallback_ = false;
+  double frame_scene_vp_[4][4]{};
+  double frame_scene_vp_fallback_[4][4]{};
+  bool has_prev_scene_vp_ = false;
+  double prev_scene_vp_[4][4]{};
+  double prev_scene_inv_vp_[4][4]{};
+  VkExtent2D prev_scene_extent_{0, 0};
+  bool had_scene_last_frame_ = false;
+  bool ran_upscale_this_frame_ = false;
+  // Set per frame by UpdateFrameJitterLocked: jitter + scene mip LOD bias are applied.
+  bool temporal_active_ = false;
+
+  // Camera motion vector compute resources (at S_in, VK_FORMAT_R16G16_SFLOAT).
+  VkDescriptorSetLayout mv_set_layout_ = VK_NULL_HANDLE;
+  VkPipelineLayout mv_pipeline_layout_ = VK_NULL_HANDLE;
+  VkPipeline mv_pipeline_ = VK_NULL_HANDLE;
+  VkSampler mv_sampler_ = VK_NULL_HANDLE;
+  VkImage mv_image_ = VK_NULL_HANDLE;
+  VkDeviceMemory mv_memory_ = VK_NULL_HANDLE;
+  VkImageView mv_view_ = VK_NULL_HANDLE;
+  VkExtent2D mv_extent_{0, 0};
+  VkImageLayout mv_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
 
   std::array<SubmissionSlot, kSubmissionSlotCount> slots_{};
   uint32_t current_slot_ = 0;
@@ -501,6 +536,13 @@ class NativeRenderer {
     uint64_t resolves_failed = 0;
     uint64_t upscales = 0;
     uint64_t upscale_failures = 0;
+    uint64_t upscale_resets = 0;
+    // Reset reasons: no camera VP this frame, no previous history (no scene / VP last frame or
+    // extent change), camera cut heuristics.
+    uint64_t upscale_resets_no_vp = 0;
+    uint64_t upscale_resets_no_history = 0;
+    uint64_t upscale_resets_cut = 0;
+    uint64_t jittered_draws = 0;
     uint64_t submissions = 0;
     uint64_t presents_frontbuffer = 0;
     uint64_t presents_fallback = 0;

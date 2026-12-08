@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <optional>
@@ -23,8 +24,10 @@
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/memory/utils.h>
+#include <rex/ui/vulkan/util.h>
 
 #include "native_renderer/gpu_timer.h"
+#include "native_renderer/motion_vector_shaders.h"
 #include "native_renderer/native_graphics_system.h"
 #include "native_renderer/native_renderer.h"
 
@@ -180,7 +183,7 @@ SamplerKey BuildSamplerKey(const xenos::xe_gpu_texture_fetch_t& fetch,
                            const SpirvShader::SamplerBinding& binding,
                            const rex::ui::vulkan::VulkanDevice::Properties& props,
                            int32_t aniso_override, uint32_t mip_min_level,
-                           uint32_t mip_max_level) noexcept {
+                           uint32_t mip_max_level, uint32_t neg_lod_bias_q8 = 0u) noexcept {
   xenos::ClampMode cx, cy, cz;
   texture_util::GetClampModesForDimension(fetch, cx, cy, cz);
   auto normalize = [&](xenos::ClampMode m) {
@@ -235,7 +238,156 @@ SamplerKey BuildSamplerKey(const xenos::xe_gpu_texture_fetch_t& fetch,
     aniso = xenos::AnisoFilter::kDisabled;
   }
   return PackSamplerKey(uint32_t(cx), uint32_t(cy), uint32_t(cz), border_color, mag_linear,
-                        min_linear, mip_linear, mip_base_map, mip_min_level, uint32_t(aniso));
+                        min_linear, mip_linear, mip_base_map, mip_min_level, uint32_t(aniso),
+                        neg_lod_bias_q8);
+}
+
+bool IsFiniteMatrix4x4(const std::array<float, 4>* rows) noexcept {
+  bool any_nonzero = false;
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) {
+      const float v = rows[r][c];
+      if (!std::isfinite(v)) {
+        return false;
+      }
+      if (v != 0.0f) {
+        any_nonzero = true;
+      }
+    }
+  }
+  return any_nonzero;
+}
+
+void Multiply4x4(const double a[4][4], const double b[4][4], double out[4][4]) noexcept {
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) {
+      out[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c] +
+                  a[r][3] * b[3][c];
+    }
+  }
+}
+
+bool Invert4x4(const double m[4][4], double inv_out[4][4]) noexcept {
+  double aug[4][8]{};
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) {
+      aug[r][c] = m[r][c];
+      aug[r][4 + c] = (r == c) ? 1.0 : 0.0;
+    }
+  }
+  for (int col = 0; col < 4; ++col) {
+    int pivot_row = col;
+    double max_val = std::abs(aug[col][col]);
+    for (int r = col + 1; r < 4; ++r) {
+      const double v = std::abs(aug[r][col]);
+      if (v > max_val) {
+        max_val = v;
+        pivot_row = r;
+      }
+    }
+    if (max_val < 1e-12 || !std::isfinite(max_val)) {
+      return false;
+    }
+    if (pivot_row != col) {
+      for (int c = 0; c < 8; ++c) {
+        std::swap(aug[col][c], aug[pivot_row][c]);
+      }
+    }
+    const double inv_piv = 1.0 / aug[col][col];
+    for (int c = 0; c < 8; ++c) {
+      aug[col][c] *= inv_piv;
+    }
+    for (int r = 0; r < 4; ++r) {
+      if (r == col) {
+        continue;
+      }
+      const double factor = aug[r][col];
+      if (factor != 0.0) {
+        for (int c = 0; c < 8; ++c) {
+          aug[r][c] -= factor * aug[col][c];
+        }
+      }
+    }
+  }
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) {
+      if (!std::isfinite(aug[r][4 + c])) {
+        return false;
+      }
+      inv_out[r][c] = aug[r][4 + c];
+    }
+  }
+  return true;
+}
+
+bool ExtractEyeAndForward(const double inv_vp[4][4], double eye_out[3],
+                          double fwd_out[3]) noexcept {
+  // For right-handed standard-Z perspective (P[2][3] = -1, P[3][2] = -n*f/(f-n)),
+  // clip = (0, 0, 1, 0) unprojects to (1/p32) * (eye_world, 1).
+  if (std::abs(inv_vp[2][3]) < 1e-9) {
+    return false;
+  }
+  for (int i = 0; i < 3; ++i) {
+    eye_out[i] = inv_vp[2][i] / inv_vp[2][3];
+  }
+  const double pw = 0.5 * inv_vp[2][3] + inv_vp[3][3];
+  if (std::abs(pw) < 1e-9) {
+    return false;
+  }
+  double len_sq = 0.0;
+  for (int i = 0; i < 3; ++i) {
+    const double pt = (0.5 * inv_vp[2][i] + inv_vp[3][i]) / pw;
+    fwd_out[i] = pt - eye_out[i];
+    len_sq += fwd_out[i] * fwd_out[i];
+  }
+  if (len_sq < 1e-12 || !std::isfinite(len_sq)) {
+    return false;
+  }
+  const double inv_len = 1.0 / std::sqrt(len_sq);
+  for (int i = 0; i < 3; ++i) {
+    fwd_out[i] *= inv_len;
+  }
+  return true;
+}
+
+bool IsCameraCut(const double cur_vp[4][4], const double cur_inv_vp[4][4],
+                 const double prev_vp[4][4], const double prev_inv_vp[4][4],
+                 const double reproj[4][4]) noexcept {
+  double eye_cur[3], fwd_cur[3], eye_prev[3], fwd_prev[3];
+  if (ExtractEyeAndForward(cur_inv_vp, eye_cur, fwd_cur) &&
+      ExtractEyeAndForward(prev_inv_vp, eye_prev, fwd_prev)) {
+    const double dx = eye_cur[0] - eye_prev[0];
+    const double dy = eye_cur[1] - eye_prev[1];
+    const double dz = eye_cur[2] - eye_prev[2];
+    if (dx * dx + dy * dy + dz * dz > 15.0 * 15.0) {
+      return true;
+    }
+    const double dot =
+        fwd_cur[0] * fwd_prev[0] + fwd_cur[1] * fwd_prev[1] + fwd_cur[2] * fwd_prev[2];
+    if (dot < 0.7) {
+      return true;
+    }
+  }
+  const double cw = 0.5 * reproj[2][3] + reproj[3][3];
+  if (cw <= 1e-5) {
+    return true;
+  }
+  const double cx = (0.5 * reproj[2][0] + reproj[3][0]) / cw;
+  const double cy = (0.5 * reproj[2][1] + reproj[3][1]) / cw;
+  if (std::abs(cx) > 0.8 || std::abs(cy) > 0.8) {
+    return true;
+  }
+  const double s_cur = std::sqrt(cur_vp[0][0] * cur_vp[0][0] + cur_vp[1][0] * cur_vp[1][0] +
+                                 cur_vp[2][0] * cur_vp[2][0]);
+  const double s_prev = std::sqrt(prev_vp[0][0] * prev_vp[0][0] + prev_vp[1][0] * prev_vp[1][0] +
+                                  prev_vp[2][0] * prev_vp[2][0]);
+  if (s_prev > 1e-6 && s_cur > 1e-6) {
+    const double ratio = s_cur / s_prev;
+    if (ratio < 0.85 || ratio > 1.18) {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool IsHdrColorFormat(xenos::ColorRenderTargetFormat fmt) noexcept {
@@ -705,9 +857,11 @@ bool NativeRenderer::RunEndOfSceneUpscaleLocked(VkCommandBuffer cmd) {
     return false;
   }
   if (inputs.depth_in == VK_NULL_HANDLE && last_scene_depth_rt_ &&
+      last_scene_depth_rt_->samples == VK_SAMPLE_COUNT_1_BIT &&
       last_scene_depth_rt_->depth_only_view != VK_NULL_HANDLE &&
       last_scene_depth_rt_->width == inputs.input_extent.width &&
       last_scene_depth_rt_->height == inputs.input_extent.height) {
+    render_target_manager_->TransitionToShaderRead(*last_scene_depth_rt_, cmd);
     inputs.depth_in = last_scene_depth_rt_->image;
     inputs.depth_in_view = last_scene_depth_rt_->depth_only_view;
     inputs.depth_in_format = last_scene_depth_rt_->format;
@@ -715,21 +869,199 @@ bool NativeRenderer::RunEndOfSceneUpscaleLocked(VkCommandBuffer cmd) {
   }
 
   const bool gpu_timing = GpuTiming().enabled();
+  const auto& dfn = vulkan_device_->functions();
+
+  if (upscaler_->WantsTemporalInputs()) {
+    bool has_cur_vp = has_frame_scene_vp_ || has_frame_scene_vp_fallback_;
+    const double (*cur_vp)[4] = has_frame_scene_vp_ ? frame_scene_vp_ : frame_scene_vp_fallback_;
+    double cur_inv_vp[4][4]{};
+    if (has_cur_vp && !Invert4x4(cur_vp, cur_inv_vp)) {
+      has_cur_vp = false;
+    }
+    double reproj[4][4]{};
+    bool reset = !had_scene_last_frame_ || !has_cur_vp || !has_prev_scene_vp_ ||
+                 prev_scene_extent_.width != inputs.input_extent.width ||
+                 prev_scene_extent_.height != inputs.input_extent.height;
+    if (!reset) {
+      Multiply4x4(cur_inv_vp, prev_scene_vp_, reproj);
+      if (IsCameraCut(cur_vp, cur_inv_vp, prev_scene_vp_, prev_scene_inv_vp_, reproj)) {
+        reset = true;
+      }
+    }
+    if (reset) {
+      ++stats_.upscale_resets;
+      if (!has_cur_vp) {
+        ++stats_.upscale_resets_no_vp;
+      } else if (!had_scene_last_frame_ || !has_prev_scene_vp_ ||
+                 prev_scene_extent_.width != inputs.input_extent.width ||
+                 prev_scene_extent_.height != inputs.input_extent.height) {
+        ++stats_.upscale_resets_no_history;
+      } else {
+        ++stats_.upscale_resets_cut;
+      }
+    }
+
+    if (inputs.depth_in_view != VK_NULL_HANDLE && mv_pipeline_ != VK_NULL_HANDLE &&
+        EnsureCameraMvImageLocked(inputs.input_extent)) {
+      if (inputs.depth_in_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        const VkImageAspectFlags depth_aspect =
+            (inputs.depth_in_format == VK_FORMAT_R32_SFLOAT) ? VK_IMAGE_ASPECT_COLOR_BIT
+                                                             : VK_IMAGE_ASPECT_DEPTH_BIT;
+        VkImageMemoryBarrier depth_to_read{};
+        depth_to_read.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        depth_to_read.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        depth_to_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        depth_to_read.oldLayout = inputs.depth_in_layout;
+        depth_to_read.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        depth_to_read.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        depth_to_read.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        depth_to_read.image = inputs.depth_in;
+        depth_to_read.subresourceRange =
+            rex::ui::vulkan::util::InitializeSubresourceRange(depth_aspect);
+        dfn.vkCmdPipelineBarrier(cmd,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT |
+                                     VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                                 &depth_to_read);
+        inputs.depth_in_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      }
+
+      VkDescriptorSet mv_set = VK_NULL_HANDLE;
+      VkDescriptorSetAllocateInfo alloc_info{};
+      alloc_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+      alloc_info.descriptorPool = slots_[current_slot_].transient_pool;
+      alloc_info.descriptorSetCount = 1;
+      alloc_info.pSetLayouts = &mv_set_layout_;
+      if (dfn.vkAllocateDescriptorSets(vulkan_device_->device(), &alloc_info, &mv_set) ==
+          VK_SUCCESS) {
+        VkDescriptorImageInfo src_info{mv_sampler_, inputs.depth_in_view,
+                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorImageInfo dst_info{VK_NULL_HANDLE, mv_view_, VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet writes[2]{};
+        writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[0].dstSet = mv_set;
+        writes[0].dstBinding = 0;
+        writes[0].descriptorCount = 1;
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[0].pImageInfo = &src_info;
+        writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[1].dstSet = mv_set;
+        writes[1].dstBinding = 1;
+        writes[1].descriptorCount = 1;
+        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        writes[1].pImageInfo = &dst_info;
+        dfn.vkUpdateDescriptorSets(vulkan_device_->device(), 2, writes, 0, nullptr);
+
+        VkImageMemoryBarrier mv_to_gen{};
+        mv_to_gen.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        mv_to_gen.srcAccessMask =
+            (mv_layout_ == VK_IMAGE_LAYOUT_UNDEFINED) ? 0u : VK_ACCESS_SHADER_READ_BIT;
+        mv_to_gen.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mv_to_gen.oldLayout = mv_layout_;
+        mv_to_gen.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        mv_to_gen.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        mv_to_gen.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        mv_to_gen.image = mv_image_;
+        mv_to_gen.subresourceRange =
+            rex::ui::vulkan::util::InitializeSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT);
+        dfn.vkCmdPipelineBarrier(cmd,
+                                 mv_layout_ == VK_IMAGE_LAYOUT_UNDEFINED
+                                     ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+                                     : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                                 &mv_to_gen);
+
+        CameraMvPushConstants pc{};
+        if (!reset) {
+          for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 4; ++c) {
+              pc.reproj[r][c] = float(reproj[r][c]);
+            }
+          }
+          pc.zero_mode = 0u;
+        } else {
+          pc.zero_mode = 1u;
+        }
+        pc.extent[0] = float(inputs.input_extent.width);
+        pc.extent[1] = float(inputs.input_extent.height);
+        pc.inv_extent[0] = 1.0f / float(inputs.input_extent.width);
+        pc.inv_extent[1] = 1.0f / float(inputs.input_extent.height);
+        // The shader unjitters with (px + 0.5 + jitter_px); geometry moved by +jitter.
+        pc.jitter_px[0] = -frame_jitter_x_;
+        pc.jitter_px[1] = -frame_jitter_y_;
+        pc.u_extent[0] = inputs.input_extent.width;
+        pc.u_extent[1] = inputs.input_extent.height;
+
+        if (gpu_timing) {
+          GpuTiming().Begin(cmd, GpuCategory::kUpscale, "camera_mv");
+        }
+        dfn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mv_pipeline_);
+        dfn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mv_pipeline_layout_, 0, 1,
+                                    &mv_set, 0, nullptr);
+        dfn.vkCmdPushConstants(cmd, mv_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                               sizeof(pc), &pc);
+        dfn.vkCmdDispatch(cmd, (inputs.input_extent.width + 15u) / 16u,
+                          (inputs.input_extent.height + 7u) / 8u, 1u);
+        if (gpu_timing) {
+          GpuTiming().End(cmd);
+        }
+
+        VkImageMemoryBarrier mv_to_read = mv_to_gen;
+        mv_to_read.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mv_to_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        mv_to_read.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        mv_to_read.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        dfn.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                                 &mv_to_read);
+        mv_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+        inputs.motion_vectors = mv_image_;
+        inputs.motion_vectors_view = mv_view_;
+        inputs.motion_vectors_format = VK_FORMAT_R16G16_SFLOAT;
+        inputs.motion_vectors_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      }
+    }
+
+    inputs.jitter_x = frame_jitter_x_;
+    inputs.jitter_y = frame_jitter_y_;
+    inputs.reset = reset;
+
+    if (has_cur_vp) {
+      std::memcpy(prev_scene_vp_, cur_vp, sizeof(prev_scene_vp_));
+      std::memcpy(prev_scene_inv_vp_, cur_inv_vp, sizeof(prev_scene_inv_vp_));
+      has_prev_scene_vp_ = true;
+      prev_scene_extent_ = inputs.input_extent;
+    } else {
+      has_prev_scene_vp_ = false;
+    }
+  }
+
   if (gpu_timing) {
-    GpuTiming().Begin(cmd, GpuCategory::kUpscale, "upscale");
+    GpuTiming().Begin(cmd, GpuCategory::kUpscale, upscaler_->Name());
   }
   const bool ok = upscaler_->Execute(inputs);
   if (gpu_timing) {
     GpuTiming().End(cmd);
   }
 
+  // NGX / external upscaler backends modify Vulkan command buffer pipeline, descriptor set,
+  // and dynamic state bindings (DLSS Programming Guide §5.4).
+  recorded_ = RecordedDrawState{};
+  bound_index_buffer_ = VK_NULL_HANDLE;
+  bound_index_type_ = VK_INDEX_TYPE_MAX_ENUM;
+
   if (ok) {
-    texture_manager_->FinishUpscale(pending_scene_color_key_, open_submission_);
+    texture_manager_->FinishUpscale(pending_scene_color_key_, open_submission_,
+                                    inputs.color_in_layout);
     ++stats_.upscales;
+    ran_upscale_this_frame_ = true;
+    had_scene_last_frame_ = true;
     if (ShouldLogDrawsLocked()) {
-      REXLOG_INFO("upscale f{} {}x{} -> {}x{} ({})", frame_index_, inputs.input_extent.width,
-                  inputs.input_extent.height, inputs.output_extent.width,
-                  inputs.output_extent.height, upscaler_->Name());
+      REXLOG_INFO("upscale f{} {}x{} -> {}x{} ({} jit=({:.3f},{:.3f}) reset={})", frame_index_,
+                  inputs.input_extent.width, inputs.input_extent.height,
+                  inputs.output_extent.width, inputs.output_extent.height, upscaler_->Name(),
+                  inputs.jitter_x, inputs.jitter_y, inputs.reset);
     }
   } else {
     ++stats_.upscale_failures;
@@ -983,6 +1315,43 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
   }
   lap.Mark(PerfStage::kRenderTargets);
 
+  const uint64_t vs_m2 = dse->vs_float_plan.used_mask[2];
+  const uint64_t vs_m3 = dse->vs_float_plan.used_mask[3];
+  const bool vs_uses_vp = (vs_m3 & 0xFull) == 0xFull;
+  const bool vs_uses_proj = (vs_m2 & (0xFull << 32)) == (0xFull << 32);
+  const bool vs_uses_view = (vs_m2 & (0xFull << 36)) == (0xFull << 36);
+  const bool vs_uses_wvp = (vs_m2 & (0xFull << 28)) == (0xFull << 28);
+  const bool vs_uses_camera = vs_uses_vp || vs_uses_proj || vs_uses_wvp;
+  const bool clip_enabled = !regs.Get<reg::PA_CL_CLIP_CNTL>().clip_disable;
+  if (scene_split_active_ && frame_phase_ == FramePhase::kScene &&
+      ref_rt->guest_width >= 1120u && ref_rt->guest_height >= 584u &&
+      ref_rt->scale_x == scene_scale_ && ref_rt->scale_y == scene_scale_) {
+    scene_host_extent_ = {ref_rt->width, ref_rt->height};
+    if (!has_frame_scene_vp_ && vs_uses_vp && IsFiniteMatrix4x4(&vs_float_consts_[192])) {
+      for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+          frame_scene_vp_[r][c] = double(vs_float_consts_[192 + r][c]);
+        }
+      }
+      has_frame_scene_vp_ = true;
+    } else if (!has_frame_scene_vp_ && !has_frame_scene_vp_fallback_ && vs_uses_proj &&
+               vs_uses_view && IsFiniteMatrix4x4(&vs_float_consts_[164]) &&
+               IsFiniteMatrix4x4(&vs_float_consts_[160])) {
+      double v[4][4], p[4][4];
+      for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+          v[r][c] = double(vs_float_consts_[164 + r][c]);
+          p[r][c] = double(vs_float_consts_[160 + r][c]);
+        }
+      }
+      Multiply4x4(v, p, frame_scene_vp_fallback_);
+      has_frame_scene_vp_fallback_ = true;
+    }
+  }
+  const bool is_scene_3d_draw =
+      temporal_active_ && frame_phase_ == FramePhase::kScene && clip_enabled &&
+      IsScreenProportionalSize(ref_rt->guest_width, ref_rt->guest_height) && vs_uses_camera;
+
   // --- Textures and samplers -------------------------------------------------
   struct StageBindings {
     std::array<VkDescriptorImageInfo, 32> images;
@@ -1106,7 +1475,8 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
                                                        nullptr, &mip_min, &mip_max);
       }
       const VkSampler sampler = pipeline_cache_->GetSampler(
-          BuildSamplerKey(fetch, sb, props, aniso_override_, mip_min, mip_max));
+          BuildSamplerKey(fetch, sb, props, aniso_override_, mip_min, mip_max,
+                          (is_scene_3d_draw && s == 1u) ? scene_mip_lod_bias_q8_ : 0u));
       if (sampler == VK_NULL_HANDLE) {
         return DrawResult::kFailed;
       }
@@ -1338,6 +1708,15 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
   sys_in.draw_scale_y = draw_scale.y;
   sys_in.viewport = viewport_info;
   sys_in.normalized_depth_control = normalized_depth;
+  if (is_scene_3d_draw && scene_host_extent_.width > 0u && scene_host_extent_.height > 0u) {
+    ++stats_.jittered_draws;
+    // DLSS convention (Programming Guide 3.7.2/3.7.3): the jitter passed to the upscaler is the
+    // displacement applied to the projection, in input pixels with +Y down. Host Vulkan NDC is
+    // Y-down too, so geometry moves by +jitter pixels and pixel centers sample the unjittered
+    // scene at (center - jitter).
+    sys_in.jitter_ndc_x = 2.0f * frame_jitter_x_ / float(scene_host_extent_.width);
+    sys_in.jitter_ndc_y = 2.0f * frame_jitter_y_ / float(scene_host_extent_.height);
+  }
   SpirvShaderTranslator::SystemConstants system_constants;
   sd.BuildSystemConstants(sys_in, system_constants);
 
@@ -1613,6 +1992,12 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
   if (!BeginRenderingLocked(pass_color, color_rt != nullptr, color_op, pass_depth, depth_written,
                             stencil_written, color_touch_ptr, color_overwrite_ptr)) {
     return DrawResult::kFailed;
+  }
+  if (scene_split_active_ && frame_phase_ == FramePhase::kScene && depth_written && depth_rt &&
+      depth_rt->samples == VK_SAMPLE_COUNT_1_BIT && depth_rt->guest_width >= 1120u &&
+      depth_rt->guest_height >= 584u && depth_rt->scale_x == scene_scale_ &&
+      depth_rt->scale_y == scene_scale_) {
+    last_scene_depth_rt_ = depth_rt;
   }
   lap.Mark(PerfStage::kBeginRendering);
   RecordedDrawState& rec = recorded_;

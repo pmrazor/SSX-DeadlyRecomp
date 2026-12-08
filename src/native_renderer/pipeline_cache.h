@@ -182,18 +182,19 @@ struct GuestCreationSnapshot {
   uint64_t total_ns() const noexcept { return translate_ns + module_ns + pipeline_ns; }
 };
 
-// Packed 22-bit sampler key (UINT32_MAX reserved as empty cache sentinel).
+// Packed 28-bit sampler key (UINT32_MAX reserved as empty cache sentinel):
+// bits 0..21: wrap / filter / mip_min / aniso; bits 22..27: quantized negative mip LOD bias (1/8 steps).
 using SamplerKey = uint32_t;
 
 inline SamplerKey PackSamplerKey(uint32_t clamp_x, uint32_t clamp_y, uint32_t clamp_z,
                                  uint32_t border_color, bool mag_linear, bool min_linear,
                                  bool mip_linear, bool mip_base_map, uint32_t mip_min_level,
-                                 uint32_t aniso) noexcept {
+                                 uint32_t aniso, uint32_t neg_lod_bias_q8 = 0u) noexcept {
   return (clamp_x & 7u) | ((clamp_y & 7u) << 3) | ((clamp_z & 7u) << 6) |
          ((border_color & 3u) << 9) | (uint32_t(mag_linear) << 11) |
          (uint32_t(min_linear) << 12) | (uint32_t(mip_linear) << 13) |
          (uint32_t(mip_base_map) << 14) | ((mip_min_level & 0xFu) << 15) |
-         ((aniso & 7u) << 19);
+         ((aniso & 7u) << 19) | ((neg_lod_bias_q8 & 0x3Fu) << 22);
 }
 
 class PipelineCache {
@@ -275,6 +276,7 @@ class PipelineCache {
 
   const rex::ui::vulkan::VulkanDevice* vulkan_device_ = nullptr;
   uint32_t shared_memory_binding_count_ = 1;
+  float max_sampler_lod_bias_ = 2.0f;
   VkDescriptorSetLayout empty_layout_ = VK_NULL_HANDLE;
   VkDescriptorSetLayout shared_memory_layout_ = VK_NULL_HANDLE;
   VkDescriptorSetLayout constants_layout_ = VK_NULL_HANDLE;

@@ -280,7 +280,8 @@ class TextureManager {
   // Populates `out_inputs` from `scene_staging_` -> output-scale TextureEntry for `color_key`.
   bool PrepareUpscale(const TextureKey& color_key, RtScale out_scale,
                       const TextureKey* optional_depth_key, UpscaleInputs& out_inputs);
-  void FinishUpscale(const TextureKey& color_key, uint64_t submission);
+  void FinishUpscale(const TextureKey& color_key, uint64_t submission,
+                     VkImageLayout color_in_final_layout = VK_IMAGE_LAYOUT_UNDEFINED);
   void RecordResolveFailure(const ResolveFailureKey& key);
 
   uint64_t resolve_copies() const { return resolve_copies_; }

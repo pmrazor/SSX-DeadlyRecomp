@@ -1,7 +1,7 @@
 From bd94bda0887acb368f86c681c0b181642fb6657c Mon Sep 17 00:00:00 2001
 From: "PM.RAZOR" <hslee1659@naver.com>
 Date: Sat, 3 Oct 2026 14:08:40 +0900
-Subject: [PATCH 01/14] Fix crashes and rendering bugs found while porting SSX
+Subject: [PATCH 01/15] Fix crashes and rendering bugs found while porting SSX
  (2012)
 
 - Input: serialize InputSystem entry points; concurrent guest polling
@@ -35,7 +35,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  12 files changed, 315 insertions(+), 7 deletions(-)
 
 diff --git a/include/rex/graphics/d3d12/command_processor.h b/include/rex/graphics/d3d12/command_processor.h
-index 96d362b..83e7a9e 100644
+index 96d362b3..83e7a9e3 100644
 --- a/include/rex/graphics/d3d12/command_processor.h
 +++ b/include/rex/graphics/d3d12/command_processor.h
 @@ -186,6 +186,9 @@ class D3D12CommandProcessor : public CommandProcessor {
@@ -49,7 +49,7 @@ index 96d362b..83e7a9e 100644
    void SetViewport(const D3D12_VIEWPORT& viewport);
    void SetScissorRect(const D3D12_RECT& scissor_rect);
 diff --git a/include/rex/graphics/d3d12/deferred_command_list.h b/include/rex/graphics/d3d12/deferred_command_list.h
-index 7f1eb7f..774fdcc 100644
+index 7f1eb7f7..774fdccf 100644
 --- a/include/rex/graphics/d3d12/deferred_command_list.h
 +++ b/include/rex/graphics/d3d12/deferred_command_list.h
 @@ -11,6 +11,8 @@
@@ -77,7 +77,7 @@ index 7f1eb7f..774fdcc 100644
    D3D12_RECT* ClearDepthStencilViewAllocatedRects(D3D12_CPU_DESCRIPTOR_HANDLE depth_stencil_view,
                                                    D3D12_CLEAR_FLAGS clear_flags, FLOAT depth,
 diff --git a/include/rex/input/input_system.h b/include/rex/input/input_system.h
-index 1cb3faa..790e6c9 100644
+index 1cb3faa5..790e6c9f 100644
 --- a/include/rex/input/input_system.h
 +++ b/include/rex/input/input_system.h
 @@ -11,6 +11,7 @@
@@ -101,7 +101,7 @@ index 1cb3faa..790e6c9 100644
  
  /// Create a default InputSystem with SDL + NOP drivers.
 diff --git a/src/core/cvar.cpp b/src/core/cvar.cpp
-index 228728d..a8e3e78 100644
+index 228728de..a8e3e78d 100644
 --- a/src/core/cvar.cpp
 +++ b/src/core/cvar.cpp
 @@ -643,7 +643,8 @@ void LoadConfig(const std::filesystem::path& config_path) {
@@ -115,7 +115,7 @@ index 228728d..a8e3e78 100644
      REXLOG_DEBUG("Loaded config from {}", config_path.string());
    } catch (const toml::parse_error& err) {
 diff --git a/src/core/logging.cpp b/src/core/logging.cpp
-index 1645848..ea1b089 100644
+index 1645848c..ea1b089f 100644
 --- a/src/core/logging.cpp
 +++ b/src/core/logging.cpp
 @@ -20,6 +20,8 @@
@@ -138,7 +138,7 @@ index 1645848..ea1b089 100644
      if (!log_table)
        return result;
 diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
-index 19874a5..a19e572 100644
+index 19874a53..a19e5728 100644
 --- a/src/graphics/d3d12/command_processor.cpp
 +++ b/src/graphics/d3d12/command_processor.cpp
 @@ -32,6 +32,10 @@
@@ -213,7 +213,7 @@ index 19874a5..a19e572 100644
      direct_queue->ExecuteCommandLists(1, execute_command_lists);
      command_allocator_writable_first_->last_usage_submission = submission_current_;
 diff --git a/src/graphics/d3d12/deferred_command_list.cpp b/src/graphics/d3d12/deferred_command_list.cpp
-index e6d6277..e27e3b1 100644
+index e6d6277c..e27e3b1a 100644
 --- a/src/graphics/d3d12/deferred_command_list.cpp
 +++ b/src/graphics/d3d12/deferred_command_list.cpp
 @@ -9,6 +9,9 @@
@@ -358,7 +358,7 @@ index e6d6277..e27e3b1 100644
  
  void* DeferredCommandList::WriteCommand(Command command, size_t arguments_size_bytes) {
 diff --git a/src/graphics/d3d12/render_target_cache.cpp b/src/graphics/d3d12/render_target_cache.cpp
-index dd321a5..cc89a38 100644
+index dd321a5f..cc89a388 100644
 --- a/src/graphics/d3d12/render_target_cache.cpp
 +++ b/src/graphics/d3d12/render_target_cache.cpp
 @@ -3043,8 +3043,9 @@ ID3D12PipelineState* const* D3D12RenderTargetCache::GetOrCreateTransferPipelines
@@ -374,7 +374,7 @@ index dd321a5..cc89a38 100644
                    DxbcShaderTranslator::PreSaturatedLinearToPWLGamma(a, 1, i, 1, i, 2, 0, 2, 1);
                  }
 diff --git a/src/graphics/d3d12/texture_cache.cpp b/src/graphics/d3d12/texture_cache.cpp
-index 2be0e8e..abc26d9 100644
+index 2be0e8ee..abc26d9a 100644
 --- a/src/graphics/d3d12/texture_cache.cpp
 +++ b/src/graphics/d3d12/texture_cache.cpp
 @@ -1920,6 +1920,25 @@ bool D3D12TextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
@@ -417,7 +417,7 @@ index 2be0e8e..abc26d9 100644
    desc.MipLevels = 1;
    desc.Format = d3d12_cache.GetDXGIResourceFormat(key());
 diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
-index 813bb1c..721fa61 100644
+index 813bb1c9..721fa618 100644
 --- a/src/input/input_system.cpp
 +++ b/src/input/input_system.cpp
 @@ -48,6 +48,7 @@ X_STATUS InputSystem::Setup() {
@@ -469,7 +469,7 @@ index 813bb1c..721fa61 100644
      return X_ERROR_DEVICE_NOT_CONNECTED;
    }
 diff --git a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
-index 57fd161..c810bc4 100644
+index 57fd1614..c810bc46 100644
 --- a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
 +++ b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
 @@ -13,6 +13,11 @@
@@ -619,7 +619,7 @@ index 57fd161..c810bc4 100644
    return xeNtWaitForMultipleObjectsEx(count, handles, wait_type, wait_mode, alertable,
                                        timeout_ptr ? &timeout : nullptr);
 diff --git a/src/system/achievement_manager.cpp b/src/system/achievement_manager.cpp
-index f4e0efd..80d7148 100644
+index f4e0efd9..80d7148b 100644
 --- a/src/system/achievement_manager.cpp
 +++ b/src/system/achievement_manager.cpp
 @@ -77,7 +77,8 @@ void AchievementManager::ReplaceAchievements(std::vector<AchievementInfo> achiev
@@ -643,13 +643,13 @@ index f4e0efd..80d7148 100644
      if (const auto* unlocked = table["unlocked"].as_table()) {
        for (const auto& [key, value] : *unlocked) {
 -- 
-2.55.0.windows.3
+2.56.1.windows.1
 
 
 From 03f07b3cb779aa11714c227ed536047fb19180cf Mon Sep 17 00:00:00 2001
 From: "PM.RAZOR" <hslee1659@naver.com>
 Date: Sat, 3 Oct 2026 14:52:59 +0900
-Subject: [PATCH 02/14] Add D3D12 GPU time profiler (--d3d12_gpu_profile)
+Subject: [PATCH 02/15] Add D3D12 GPU time profiler (--d3d12_gpu_profile)
 
 Timestamp queries split each submission into guest draws, render target
 ownership transfers, resolves, texture loads and swap, and the totals are
@@ -665,7 +665,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  4 files changed, 178 insertions(+)
 
 diff --git a/include/rex/graphics/d3d12/command_processor.h b/include/rex/graphics/d3d12/command_processor.h
-index 83e7a9e..2835c36 100644
+index 83e7a9e3..2835c363 100644
 --- a/include/rex/graphics/d3d12/command_processor.h
 +++ b/include/rex/graphics/d3d12/command_processor.h
 @@ -185,6 +185,20 @@ class D3D12CommandProcessor : public CommandProcessor {
@@ -719,7 +719,7 @@ index 83e7a9e..2835c36 100644
    uint64_t submission_completed_ = 0;
    ID3D12Fence* submission_fence_ = nullptr;
 diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
-index a19e572..f34a5ba 100644
+index a19e5728..f34a5bae 100644
 --- a/src/graphics/d3d12/command_processor.cpp
 +++ b/src/graphics/d3d12/command_processor.cpp
 @@ -36,6 +36,10 @@ REXCVAR_DEFINE_BOOL(d3d12_diagnose_invalid_command_lists, false, "GPU/D3D12",
@@ -911,7 +911,7 @@ index a19e572..f34a5ba 100644
      if (HRESULT close_result = command_list_->Close(); FAILED(close_result)) {
        REXGPU_ERROR("D3D12 command list Close failed: 0x{:08X}", uint32_t(close_result));
 diff --git a/src/graphics/d3d12/render_target_cache.cpp b/src/graphics/d3d12/render_target_cache.cpp
-index cc89a38..0a3ff22 100644
+index cc89a388..0a3ff22c 100644
 --- a/src/graphics/d3d12/render_target_cache.cpp
 +++ b/src/graphics/d3d12/render_target_cache.cpp
 @@ -3799,6 +3799,11 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
@@ -927,7 +927,7 @@ index cc89a38..0a3ff22 100644
  
    const ui::d3d12::D3D12Provider& provider = command_processor_.GetD3D12Provider();
 diff --git a/src/graphics/d3d12/texture_cache.cpp b/src/graphics/d3d12/texture_cache.cpp
-index abc26d9..fc8ad84 100644
+index abc26d9a..fc8ad843 100644
 --- a/src/graphics/d3d12/texture_cache.cpp
 +++ b/src/graphics/d3d12/texture_cache.cpp
 @@ -1559,6 +1559,11 @@ std::unique_ptr<TextureCache::Texture> D3D12TextureCache::CreateTexture(TextureK
@@ -943,13 +943,13 @@ index abc26d9..fc8ad84 100644
    TextureKey texture_key = d3d12_texture.key();
  
 -- 
-2.55.0.windows.3
+2.56.1.windows.1
 
 
 From 55a9d2cbb85945dc003de875cdd3b3743083ee31 Mon Sep 17 00:00:00 2001
 From: "PM.RAZOR" <hslee1659@naver.com>
 Date: Sat, 3 Oct 2026 15:14:18 +0900
-Subject: [PATCH 03/14] Fix GPU profiler recording timestamps with no query
+Subject: [PATCH 03/15] Fix GPU profiler recording timestamps with no query
  heap when disabled
 
 GpuProfileMark ran at every submission start even with --d3d12_gpu_profile
@@ -961,7 +961,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 2 insertions(+), 1 deletion(-)
 
 diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
-index f34a5ba..7bc0e02 100644
+index f34a5bae..7bc0e02f 100644
 --- a/src/graphics/d3d12/command_processor.cpp
 +++ b/src/graphics/d3d12/command_processor.cpp
 @@ -827,7 +827,8 @@ void D3D12CommandProcessor::GpuProfilePop() {
@@ -975,13 +975,13 @@ index f34a5ba..7bc0e02 100644
    if (gpu_profile_open_.segment_categories.empty()) {
      gpu_profile_open_.first_query = gpu_profile_next_query_;
 -- 
-2.55.0.windows.3
+2.56.1.windows.1
 
 
 From e9329e90fdc90da14bbdd80f758c3bff788ba258 Mon Sep 17 00:00:00 2001
 From: "PM.RAZOR" <hslee1659@naver.com>
 Date: Sat, 3 Oct 2026 15:51:48 +0900
-Subject: [PATCH 04/14] Add --d3d12_log_texture_loads texture (re)load
+Subject: [PATCH 04/15] Add --d3d12_log_texture_loads texture (re)load
  statistics
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
@@ -990,7 +990,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 53 insertions(+)
 
 diff --git a/src/graphics/d3d12/texture_cache.cpp b/src/graphics/d3d12/texture_cache.cpp
-index fc8ad84..b27ddd7 100644
+index fc8ad843..b27ddd78 100644
 --- a/src/graphics/d3d12/texture_cache.cpp
 +++ b/src/graphics/d3d12/texture_cache.cpp
 @@ -14,10 +14,14 @@
@@ -1072,13 +1072,13 @@ index fc8ad84..b27ddd7 100644
    // tail is stored as mip 0, because in this case, it would be ambiguous since
    // both the base and the mips would be on "level 0", but stored in separate
 -- 
-2.55.0.windows.3
+2.56.1.windows.1
 
 
 From a3ab07c3c098dbc0fc9b2af5b4bce1aecd846bdd Mon Sep 17 00:00:00 2001
 From: "PM.RAZOR" <hslee1659@naver.com>
 Date: Sat, 3 Oct 2026 16:15:17 +0900
-Subject: [PATCH 05/14] Reload only GPU-written slices of 2D array textures
+Subject: [PATCH 05/15] Reload only GPU-written slices of 2D array textures
 
 Guest code resolves into one slice of large 2D arrays per frame (SSX: a
 128x128x256 snow trail atlas), and the texture cache reloaded the whole
@@ -1096,7 +1096,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 133 insertions(+), 2 deletions(-)
 
 diff --git a/include/rex/graphics/pipeline/texture/cache.h b/include/rex/graphics/pipeline/texture/cache.h
-index d26cd4f..7045182 100644
+index d26cd4fb..70451825 100644
 --- a/include/rex/graphics/pipeline/texture/cache.h
 +++ b/include/rex/graphics/pipeline/texture/cache.h
 @@ -230,6 +230,18 @@ class TextureCache {
@@ -1152,7 +1152,7 @@ index d26cd4f..7045182 100644
    uint64_t current_submission_time_ = 0;
  
 diff --git a/src/graphics/d3d12/texture_cache.cpp b/src/graphics/d3d12/texture_cache.cpp
-index b27ddd7..c9489a4 100644
+index b27ddd78..c9489a4c 100644
 --- a/src/graphics/d3d12/texture_cache.cpp
 +++ b/src/graphics/d3d12/texture_cache.cpp
 @@ -36,6 +36,9 @@
@@ -1226,7 +1226,7 @@ index b27ddd7..c9489a4 100644
        location_dest.SubresourceIndex += texture_level_count;
        location_source.PlacedFootprint.Offset += host_slice_size;
 diff --git a/src/graphics/pipeline/texture/cache.cpp b/src/graphics/pipeline/texture/cache.cpp
-index 76f5600..081feea 100644
+index 76f5600c..081feea2 100644
 --- a/src/graphics/pipeline/texture/cache.cpp
 +++ b/src/graphics/pipeline/texture/cache.cpp
 @@ -228,6 +228,10 @@ TextureCache::TextureCache(const RegisterFile& register_file, SharedMemory& shar
@@ -1334,13 +1334,13 @@ index 76f5600..081feea 100644
      [[maybe_unused]] const std::unique_lock<std::recursive_mutex>& global_lock, bool is_mip) {
    if (is_mip) {
 -- 
-2.55.0.windows.3
+2.56.1.windows.1
 
 
 From bcae94cf46283b366e634901bf309daf73d3a0e9 Mon Sep 17 00:00:00 2001
 From: "PM.RAZOR" <hslee1659@naver.com>
 Date: Sat, 3 Oct 2026 17:07:55 +0900
-Subject: [PATCH 06/14] Split GPU profiler texture loads into array/large/other
+Subject: [PATCH 06/15] Split GPU profiler texture loads into array/large/other
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
@@ -1350,7 +1350,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 19 insertions(+), 7 deletions(-)
 
 diff --git a/include/rex/graphics/d3d12/command_processor.h b/include/rex/graphics/d3d12/command_processor.h
-index 2835c36..22f20b0 100644
+index 2835c363..22f20b09 100644
 --- a/include/rex/graphics/d3d12/command_processor.h
 +++ b/include/rex/graphics/d3d12/command_processor.h
 @@ -192,7 +192,9 @@ class D3D12CommandProcessor : public CommandProcessor {
@@ -1365,7 +1365,7 @@ index 2835c36..22f20b0 100644
      kCount,
    };
 diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
-index 7bc0e02..1523eb6 100644
+index 7bc0e02f..1523eb63 100644
 --- a/src/graphics/d3d12/command_processor.cpp
 +++ b/src/graphics/d3d12/command_processor.cpp
 @@ -884,7 +884,8 @@ void D3D12CommandProcessor::GpuProfileCollect() {
@@ -1379,7 +1379,7 @@ index 7bc0e02..1523eb6 100644
    std::string text;
    for (size_t i = 0; i < size_t(GpuProfileCategory::kCount); ++i) {
 diff --git a/src/graphics/d3d12/texture_cache.cpp b/src/graphics/d3d12/texture_cache.cpp
-index c9489a4..719cee5 100644
+index c9489a4c..719cee5f 100644
 --- a/src/graphics/d3d12/texture_cache.cpp
 +++ b/src/graphics/d3d12/texture_cache.cpp
 @@ -1570,11 +1570,6 @@ std::unique_ptr<TextureCache::Texture> D3D12TextureCache::CreateTexture(TextureK
@@ -1416,13 +1416,13 @@ index c9489a4..719cee5 100644
    // for tracked 2D arrays (see Texture::NoteBaseWrite), otherwise all.
    uint32_t base_slice_first = 0;
 -- 
-2.55.0.windows.3
+2.56.1.windows.1
 
 
 From 6b351a6a602c5ebd136f39f3324df7d95e7a868e Mon Sep 17 00:00:00 2001
 From: "PM.RAZOR" <hslee1659@naver.com>
 Date: Sat, 3 Oct 2026 17:27:42 +0900
-Subject: [PATCH 07/14] Partial reloads for tiled 3D textures in groups of 8
+Subject: [PATCH 07/15] Partial reloads for tiled 3D textures in groups of 8
  slices
 
 SSX's snow trail texture is a tiled 128x128x256 volume, not a 2D array, so
@@ -1439,7 +1439,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 67 insertions(+), 11 deletions(-)
 
 diff --git a/src/graphics/d3d12/texture_cache.cpp b/src/graphics/d3d12/texture_cache.cpp
-index 719cee5..2e385e4 100644
+index 719cee5f..2e385e4b 100644
 --- a/src/graphics/d3d12/texture_cache.cpp
 +++ b/src/graphics/d3d12/texture_cache.cpp
 @@ -1632,6 +1632,12 @@ bool D3D12TextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
@@ -1559,7 +1559,7 @@ index 719cee5..2e385e4 100644
        location_source.PlacedFootprint.Offset += host_slice_size;
      }
 diff --git a/src/graphics/pipeline/texture/cache.cpp b/src/graphics/pipeline/texture/cache.cpp
-index 081feea..729bdbb 100644
+index 081feea2..729bdbb8 100644
 --- a/src/graphics/pipeline/texture/cache.cpp
 +++ b/src/graphics/pipeline/texture/cache.cpp
 @@ -661,9 +661,15 @@ TextureCache::Texture::Texture(TextureCache& texture_cache, const TextureKey& ke
@@ -1582,13 +1582,13 @@ index 081feea..729bdbb 100644
      auto lock = rex::thread::global_critical_region::AcquireDirect();
      texture_cache.partial_reload_textures_.push_back(this);
 -- 
-2.55.0.windows.3
+2.56.1.windows.1
 
 
 From b8229f8e03af8888a232f4904df448b9b5572a71 Mon Sep 17 00:00:00 2001
 From: "PM.RAZOR" <hslee1659@naver.com>
 Date: Sat, 3 Oct 2026 22:07:24 +0900
-Subject: [PATCH 08/14] Use RB_COPY_SURFACE_SLICE height for volume resolves
+Subject: [PATCH 08/15] Use RB_COPY_SURFACE_SLICE height for volume resolves
  (from xenia-canary)
 
 For resolves into 3D textures, D3D writes pitch * level height to
@@ -1603,7 +1603,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 15 insertions(+), 4 deletions(-)
 
 diff --git a/src/graphics/util/draw.cpp b/src/graphics/util/draw.cpp
-index 305380e..1c2cc1b 100644
+index 305380e9..1c2cc1b8 100644
 --- a/src/graphics/util/draw.cpp
 +++ b/src/graphics/util/draw.cpp
 @@ -951,8 +951,19 @@ bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
@@ -1649,13 +1649,13 @@ index 305380e..1c2cc1b 100644
        copy_dest_base_adjusted += texture_util::GetTiledOffset2D(
            int32_t(dest_base_x), int32_t(dest_base_y), rb_copy_dest_pitch.copy_dest_pitch, bpp_log2);
 -- 
-2.55.0.windows.3
+2.56.1.windows.1
 
 
 From 5f79de941cdd04e262fbbd81c40a12e2c6260ad2 Mon Sep 17 00:00:00 2001
 From: "PM.RAZOR" <hslee1659@naver.com>
 Date: Sat, 3 Oct 2026 22:20:23 +0900
-Subject: [PATCH 09/14] GPU profiler: split guest draws by render target MSAA
+Subject: [PATCH 09/15] GPU profiler: split guest draws by render target MSAA
  sample count
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
@@ -1665,7 +1665,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 20 insertions(+), 3 deletions(-)
 
 diff --git a/include/rex/graphics/d3d12/command_processor.h b/include/rex/graphics/d3d12/command_processor.h
-index 22f20b0..c5e6497 100644
+index 22f20b09..c5e64978 100644
 --- a/include/rex/graphics/d3d12/command_processor.h
 +++ b/include/rex/graphics/d3d12/command_processor.h
 @@ -196,6 +196,8 @@ class D3D12CommandProcessor : public CommandProcessor {
@@ -1687,7 +1687,7 @@ index 22f20b0..c5e6497 100644
      uint64_t submission;
      uint32_t first_query;
 diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
-index 1523eb6..acadd7b 100644
+index 1523eb63..acadd7ba 100644
 --- a/src/graphics/d3d12/command_processor.cpp
 +++ b/src/graphics/d3d12/command_processor.cpp
 @@ -836,7 +836,7 @@ void D3D12CommandProcessor::GpuProfileMark() {
@@ -1731,13 +1731,13 @@ index 1523eb6..acadd7b 100644
                                      normalized_color_mask, *vertex_shader)) {
      return false;
 -- 
-2.55.0.windows.3
+2.56.1.windows.1
 
 
 From e9de3eacda2db238269ed161ef4180d797d3704e Mon Sep 17 00:00:00 2001
 From: "PM.RAZOR" <hslee1659@naver.com>
 Date: Tue, 6 Oct 2026 21:03:03 +0900
-Subject: [PATCH 10/14] Vulkan: fix 8_8_8_8_GAMMA transfer direction; add
+Subject: [PATCH 10/15] Vulkan: fix 8_8_8_8_GAMMA transfer direction; add
  --gpu_backend
 
 - Vulkan render target cache: the 8_8_8_8 <-> 8_8_8_8_GAMMA ownership
@@ -1754,7 +1754,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 12 insertions(+), 4 deletions(-)
 
 diff --git a/src/graphics/vulkan/render_target_cache.cpp b/src/graphics/vulkan/render_target_cache.cpp
-index 0298f06..8e93be2 100644
+index 0298f062..8e93be29 100644
 --- a/src/graphics/vulkan/render_target_cache.cpp
 +++ b/src/graphics/vulkan/render_target_cache.cpp
 @@ -3505,10 +3505,12 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(TransferShaderKey key)
@@ -1774,7 +1774,7 @@ index 0298f06..8e93be2 100644
                    source_color[0][i] = LinearToPWLGamma(source_color[0][i], true);
                  }
 diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
-index b94fe9e..6e9aae4 100644
+index b94fe9e4..6e9aae47 100644
 --- a/src/ui/rex_app.cpp
 +++ b/src/ui/rex_app.cpp
 @@ -51,6 +51,11 @@ REXCVAR_DEFINE_STRING(gpu_plugin, "", "GPU",
@@ -1800,13 +1800,13 @@ index b94fe9e..6e9aae4 100644
        // Fatal by design: no silent headless fallback.
        auto msg =
 -- 
-2.55.0.windows.3
+2.56.1.windows.1
 
 
 From 573e75d583ebde8bd2b5a3f883cdd86557697f0a Mon Sep 17 00:00:00 2001
 From: "PM.RAZOR" <hslee1659@naver.com>
 Date: Mon, 12 Oct 2026 18:00:25 +0900
-Subject: [PATCH 11/14] Vulkan: fix texture exponent bias and
+Subject: [PATCH 11/15] Vulkan: fix texture exponent bias and
  depth-to-stencil-bit transfers
 
 - SPIR-V translator: the texture fetch result exponent bias was read from
@@ -1834,7 +1834,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  6 files changed, 88 insertions(+), 3 deletions(-)
 
 diff --git a/src/graphics/pipeline/shader/spirv_translator_fetch.cpp b/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
-index 9ce3bb4..52dae81 100644
+index 9ce3bb4a..52dae814 100644
 --- a/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
 +++ b/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
 @@ -2030,10 +2030,22 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
@@ -1863,7 +1863,7 @@ index 9ce3bb4..52dae81 100644
          {
            uint32_t result_remaining_components = used_result_nonzero_components;
 diff --git a/src/graphics/util/draw.cpp b/src/graphics/util/draw.cpp
-index 1c2cc1b..a29f596 100644
+index 1c2cc1b8..a29f5960 100644
 --- a/src/graphics/util/draw.cpp
 +++ b/src/graphics/util/draw.cpp
 @@ -11,6 +11,8 @@
@@ -1918,7 +1918,7 @@ index 1c2cc1b..a29f596 100644
    constants_out.dest_relative.coordinate_info = coordinate_info;
    constants_out.dest_relative.dest_info = copy_dest_info;
 diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
-index 001f36b..ae0bf85 100644
+index 001f36b9..ae0bf85f 100644
 --- a/src/graphics/vulkan/command_processor.cpp
 +++ b/src/graphics/vulkan/command_processor.cpp
 @@ -34,6 +34,7 @@
@@ -1973,7 +1973,7 @@ index 001f36b..ae0bf85 100644
                                              REXCVAR_GET(vulkan_async_skip_incomplete_frames) &&
                                              frame_used_async_placeholder_pipeline_;
 diff --git a/src/graphics/vulkan/pipeline_cache.cpp b/src/graphics/vulkan/pipeline_cache.cpp
-index 91ac08f..f03995b 100644
+index 91ac08f6..f03995b0 100644
 --- a/src/graphics/vulkan/pipeline_cache.cpp
 +++ b/src/graphics/vulkan/pipeline_cache.cpp
 @@ -1246,6 +1246,11 @@ bool VulkanPipelineCache::TranslateAnalyzedShader(SpirvShaderTranslator& transla
@@ -1989,7 +1989,7 @@ index 91ac08f..f03995b 100644
    // common code.
  
 diff --git a/src/graphics/vulkan/render_target_cache.cpp b/src/graphics/vulkan/render_target_cache.cpp
-index 8e93be2..261e979 100644
+index 8e93be29..261e979b 100644
 --- a/src/graphics/vulkan/render_target_cache.cpp
 +++ b/src/graphics/vulkan/render_target_cache.cpp
 @@ -3735,6 +3735,11 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(TransferShaderKey key)
@@ -2005,7 +2005,7 @@ index 8e93be2..261e979 100644
      switch (mode.output) {
        case TransferOutput::kColor: {
 diff --git a/src/ui/vulkan/vulkan_instance.cpp b/src/ui/vulkan/vulkan_instance.cpp
-index 914b311..b17002b 100644
+index 914b311c..b17002b8 100644
 --- a/src/ui/vulkan/vulkan_instance.cpp
 +++ b/src/ui/vulkan/vulkan_instance.cpp
 @@ -134,9 +134,12 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
@@ -2023,13 +2023,13 @@ index 914b311..b17002b 100644
      // #1.
      requested_extensions.emplace("VK_KHR_surface", &vulkan_instance->extensions_.ext_KHR_surface);
 -- 
-2.55.0.windows.3
+2.56.1.windows.1
 
 
 From 57a178d9410e348373e37718b4b250f76d507411 Mon Sep 17 00:00:00 2001
 From: "PM.RAZOR" <hslee1659@naver.com>
 Date: Mon, 12 Oct 2026 18:57:06 +0900
-Subject: [PATCH 12/14] Vulkan: partial texture reloads, skip zero stencil
+Subject: [PATCH 12/15] Vulkan: partial texture reloads, skip zero stencil
  transfers, F11 capture
 
 - Port the partial base reloads of GPU-written 2D array slices and tiled 3D
@@ -2057,7 +2057,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  6 files changed, 143 insertions(+), 9 deletions(-)
 
 diff --git a/include/rex/graphics/vulkan/render_target_cache.h b/include/rex/graphics/vulkan/render_target_cache.h
-index 34f7033..b18210a 100644
+index 34f70337..b18210a2 100644
 --- a/include/rex/graphics/vulkan/render_target_cache.h
 +++ b/include/rex/graphics/vulkan/render_target_cache.h
 @@ -32,6 +32,9 @@ class VulkanCommandProcessor;
@@ -2092,7 +2092,7 @@ index 34f7033..b18210a 100644
    };
  
 diff --git a/src/graphics/d3d12/texture_cache.cpp b/src/graphics/d3d12/texture_cache.cpp
-index 2e385e4..1a84123 100644
+index 2e385e4b..1a84123c 100644
 --- a/src/graphics/d3d12/texture_cache.cpp
 +++ b/src/graphics/d3d12/texture_cache.cpp
 @@ -36,9 +36,7 @@
@@ -2107,7 +2107,7 @@ index 2e385e4..1a84123 100644
                      "Every 2 seconds, log which guest textures were (re)loaded and how many "
                      "host texels that took.");
 diff --git a/src/graphics/pipeline/texture/cache.cpp b/src/graphics/pipeline/texture/cache.cpp
-index 729bdbb..fbc13c1 100644
+index 729bdbb8..fbc13c14 100644
 --- a/src/graphics/pipeline/texture/cache.cpp
 +++ b/src/graphics/pipeline/texture/cache.cpp
 @@ -45,6 +45,9 @@ REXCVAR_DEFINE_INT32(texture_cache_memory_limit_soft_lifetime, 30, "GPU",
@@ -2121,7 +2121,7 @@ index 729bdbb..fbc13c1 100644
                      "Sample problematic 3D textures through 2D-compatible wrappers")
      .lifecycle(rex::cvar::Lifecycle::kHotReload);
 diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
-index ae0bf85..b42a789 100644
+index ae0bf85f..b42a789a 100644
 --- a/src/graphics/vulkan/command_processor.cpp
 +++ b/src/graphics/vulkan/command_processor.cpp
 @@ -67,7 +67,7 @@ REXCVAR_DEFINE_BOOL(vulkan_submit_on_primary_buffer_end, true, "GPU/Vulkan",
@@ -2168,7 +2168,7 @@ index ae0bf85..b42a789 100644
    // Create the pipeline (for this, need the render pass from the render target
    // cache), translating the shaders - doing this now to obtain the used
 diff --git a/src/graphics/vulkan/render_target_cache.cpp b/src/graphics/vulkan/render_target_cache.cpp
-index 261e979..e750718 100644
+index 261e979b..e750718e 100644
 --- a/src/graphics/vulkan/render_target_cache.cpp
 +++ b/src/graphics/vulkan/render_target_cache.cpp
 @@ -37,6 +37,9 @@
@@ -2237,7 +2237,7 @@ index 261e979..e750718 100644
        for (auto it = current_transfer_invocations_.cbegin();
             it != current_transfer_invocations_.cend(); ++it) {
 diff --git a/src/graphics/vulkan/texture_cache.cpp b/src/graphics/vulkan/texture_cache.cpp
-index ecbd940..32ab79c 100644
+index ecbd940d..32ab79c0 100644
 --- a/src/graphics/vulkan/texture_cache.cpp
 +++ b/src/graphics/vulkan/texture_cache.cpp
 @@ -33,6 +33,7 @@
@@ -2359,13 +2359,13 @@ index ecbd940..32ab79c 100644
  
    return true;
 -- 
-2.55.0.windows.3
+2.56.1.windows.1
 
 
 From e44c0d0cdc0d5f13799a00503da431106215e3fb Mon Sep 17 00:00:00 2001
 From: "PM.RAZOR" <hslee1659@naver.com>
 Date: Mon, 12 Oct 2026 19:25:04 +0900
-Subject: [PATCH 13/14] Vulkan: no RenderDoc capture code on macOS (API header
+Subject: [PATCH 13/15] Vulkan: no RenderDoc capture code on macOS (API header
  not included there)
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
@@ -2374,7 +2374,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 2 insertions(+)
 
 diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
-index b42a789..b08d071 100644
+index b42a789a..b08d0712 100644
 --- a/src/graphics/vulkan/command_processor.cpp
 +++ b/src/graphics/vulkan/command_processor.cpp
 @@ -2296,6 +2296,7 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
@@ -2394,13 +2394,13 @@ index b42a789..b08d071 100644
    bool skip_present_due_async_placeholder = REXCVAR_GET(async_shader_compilation) &&
                                              REXCVAR_GET(vulkan_async_skip_incomplete_frames) &&
 -- 
-2.55.0.windows.3
+2.56.1.windows.1
 
 
 From 2b1704355b55d6c04d1c3f9d1c469a44a8608c0d Mon Sep 17 00:00:00 2001
 From: "PM.RAZOR" <hslee1659@naver.com>
 Date: Sun, 29 Nov 2026 22:52:14 +0900
-Subject: [PATCH 14/14] Build shader translation as a static library
+Subject: [PATCH 14/15] Build shader translation as a static library
  (rexshader)
 
 ---
@@ -2428,7 +2428,7 @@ Subject: [PATCH 14/14] Build shader translation as a static library
  create mode 100644 include/rex/graphics/vulkan/texture_format_table.h
 
 diff --git a/cmake/rexglue_install.cmake b/cmake/rexglue_install.cmake
-index d9a64eb..8349b2c 100644
+index d9a64ebb..8349b2c8 100644
 --- a/cmake/rexglue_install.cmake
 +++ b/cmake/rexglue_install.cmake
 @@ -7,6 +7,7 @@ set_target_properties(rexui PROPERTIES EXPORT_NAME ui)
@@ -2477,7 +2477,7 @@ index d9a64eb..8349b2c 100644
  
  # Install the entry point source and ReXApp for SDK consumers
 diff --git a/include/rex/graphics/flags.h b/include/rex/graphics/flags.h
-index 2cf24c4..4b05ad2 100644
+index 2cf24c4c..4b05ad29 100644
 --- a/include/rex/graphics/flags.h
 +++ b/include/rex/graphics/flags.h
 @@ -12,18 +12,17 @@
@@ -2509,7 +2509,7 @@ index 2cf24c4..4b05ad2 100644
  
  #if REX_HAS_VULKAN
 diff --git a/include/rex/graphics/pipeline/render_target/cache.h b/include/rex/graphics/pipeline/render_target/cache.h
-index 3bbd52e..18a4fe0 100644
+index 3bbd52e7..18a4fe0f 100644
 --- a/include/rex/graphics/pipeline/render_target/cache.h
 +++ b/include/rex/graphics/pipeline/render_target/cache.h
 @@ -21,6 +21,7 @@
@@ -2568,7 +2568,7 @@ index 3bbd52e..18a4fe0 100644
    static void GetPSIColorFormatInfo(xenos::ColorRenderTargetFormat format, uint32_t write_mask,
 diff --git a/include/rex/graphics/pipeline/render_target/psi_format_flags.h b/include/rex/graphics/pipeline/render_target/psi_format_flags.h
 new file mode 100644
-index 0000000..a45b00e
+index 00000000..a45b00e9
 --- /dev/null
 +++ b/include/rex/graphics/pipeline/render_target/psi_format_flags.h
 @@ -0,0 +1,55 @@
@@ -2628,7 +2628,7 @@ index 0000000..a45b00e
 +
 +}  // namespace rex::graphics::render_target
 diff --git a/include/rex/graphics/pipeline/texture/cache.h b/include/rex/graphics/pipeline/texture/cache.h
-index 7045182..2a9414b 100644
+index 70451825..2a9414bb 100644
 --- a/include/rex/graphics/pipeline/texture/cache.h
 +++ b/include/rex/graphics/pipeline/texture/cache.h
 @@ -19,6 +19,7 @@
@@ -2763,7 +2763,7 @@ index 7045182..2a9414b 100644
    // resolve data. uint32_t rather than uint64_t because parts of it can be sent
 diff --git a/include/rex/graphics/pipeline/texture/load_shader_info.h b/include/rex/graphics/pipeline/texture/load_shader_info.h
 new file mode 100644
-index 0000000..db0f419
+index 00000000..db0f4199
 --- /dev/null
 +++ b/include/rex/graphics/pipeline/texture/load_shader_info.h
 @@ -0,0 +1,191 @@
@@ -2960,7 +2960,7 @@ index 0000000..db0f419
 +}  // namespace rex::graphics::texture_load
 diff --git a/include/rex/graphics/shader_flags.h b/include/rex/graphics/shader_flags.h
 new file mode 100644
-index 0000000..41ad483
+index 00000000..41ad4838
 --- /dev/null
 +++ b/include/rex/graphics/shader_flags.h
 @@ -0,0 +1,22 @@
@@ -2987,7 +2987,7 @@ index 0000000..41ad483
 +REXCVAR_DECLARE(bool, resolve_resolution_scale_fill_half_pixel_offset);
 +REXCVAR_DECLARE(std::string, dump_shaders);
 diff --git a/include/rex/graphics/vulkan/texture_cache.h b/include/rex/graphics/vulkan/texture_cache.h
-index 04856ee..ddcf0bb 100644
+index 04856ee7..ddcf0bb5 100644
 --- a/include/rex/graphics/vulkan/texture_cache.h
 +++ b/include/rex/graphics/vulkan/texture_cache.h
 @@ -19,6 +19,7 @@
@@ -3066,7 +3066,7 @@ index 04856ee..ddcf0bb 100644
    VkPipelineLayout load_pipeline_layout_ = VK_NULL_HANDLE;
 diff --git a/include/rex/graphics/vulkan/texture_format_table.h b/include/rex/graphics/vulkan/texture_format_table.h
 new file mode 100644
-index 0000000..fd625ca
+index 00000000..fd625ca6
 --- /dev/null
 +++ b/include/rex/graphics/vulkan/texture_format_table.h
 @@ -0,0 +1,421 @@
@@ -3492,7 +3492,7 @@ index 0000000..fd625ca
 +
 +}  // namespace rex::graphics::vulkan
 diff --git a/src/graphics/CMakeLists.txt b/src/graphics/CMakeLists.txt
-index 0d8f8af..1d66e45 100644
+index 0d8f8af0..1d66e451 100644
 --- a/src/graphics/CMakeLists.txt
 +++ b/src/graphics/CMakeLists.txt
 @@ -1,3 +1,76 @@
@@ -3627,7 +3627,7 @@ index 0d8f8af..1d66e45 100644
  )
  
 diff --git a/src/graphics/flags.cpp b/src/graphics/flags.cpp
-index e2983a4..76589ef 100644
+index e2983a4e..76589efd 100644
 --- a/src/graphics/flags.cpp
 +++ b/src/graphics/flags.cpp
 @@ -24,7 +24,6 @@ REXCVAR_DEFINE_BOOL(depth_transfer_not_equal_test, true, "GPU",
@@ -3639,7 +3639,7 @@ index e2983a4..76589ef 100644
                      "Use approximate compare for alpha test values to prevent "
                      "flickering on NVIDIA graphics cards");
 diff --git a/src/graphics/pipeline/shader/spirv_translator_rb.cpp b/src/graphics/pipeline/shader/spirv_translator_rb.cpp
-index 765c141..f8e4cc9 100644
+index 765c1417..f8e4cc93 100644
 --- a/src/graphics/pipeline/shader/spirv_translator_rb.cpp
 +++ b/src/graphics/pipeline/shader/spirv_translator_rb.cpp
 @@ -16,7 +16,7 @@
@@ -3770,7 +3770,7 @@ index 765c141..f8e4cc9 100644
      builder_->getBuildPoint()->addInstruction(std::move(format_switch_op));
    }
 diff --git a/src/graphics/pipeline/shader/translator.cpp b/src/graphics/pipeline/shader/translator.cpp
-index e472251..ed24697 100644
+index e472251f..ed246979 100644
 --- a/src/graphics/pipeline/shader/translator.cpp
 +++ b/src/graphics/pipeline/shader/translator.cpp
 @@ -17,8 +17,8 @@
@@ -3784,7 +3784,7 @@ index e472251..ed24697 100644
  #include <rex/math.h>
  
 diff --git a/src/graphics/pipeline/texture/cache.cpp b/src/graphics/pipeline/texture/cache.cpp
-index fbc13c1..f4c19c3 100644
+index fbc13c14..f4c19c3f 100644
 --- a/src/graphics/pipeline/texture/cache.cpp
 +++ b/src/graphics/pipeline/texture/cache.cpp
 @@ -130,83 +130,6 @@ REXCVAR_DEFINE_BOOL(pre_mask_resolve_l2_block, true, "GPU",
@@ -3872,7 +3872,7 @@ index fbc13c1..f4c19c3 100644
                             uint32_t draw_resolution_scale_x, uint32_t draw_resolution_scale_y)
      : register_file_(register_file),
 diff --git a/src/graphics/util/draw.cpp b/src/graphics/util/draw.cpp
-index a29f596..bdd4334 100644
+index a29f5960..bdd4334c 100644
 --- a/src/graphics/util/draw.cpp
 +++ b/src/graphics/util/draw.cpp
 @@ -15,12 +15,10 @@
@@ -3905,7 +3905,7 @@ index a29f596..bdd4334 100644
  // DEFINE_bool(
  //     resolve_resolution_scale_fill_half_pixel_offset, true,
 diff --git a/src/graphics/vulkan/texture_cache.cpp b/src/graphics/vulkan/texture_cache.cpp
-index 32ab79c..8cc8e0a 100644
+index 32ab79c0..8cc8e0aa 100644
 --- a/src/graphics/vulkan/texture_cache.cpp
 +++ b/src/graphics/vulkan/texture_cache.cpp
 @@ -107,332 +107,6 @@ const VkClearColorValue kInvalidTextureFetchFallbackColor = {{0.0f, 0.0f, 0.0f,
@@ -4242,7 +4242,7 @@ index 32ab79c..8cc8e0a 100644
    const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
    const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
 diff --git a/src/graphics/xenos.cpp b/src/graphics/xenos.cpp
-index ced4721..684067e 100644
+index ced4721d..684067e0 100644
 --- a/src/graphics/xenos.cpp
 +++ b/src/graphics/xenos.cpp
 @@ -11,10 +11,19 @@
@@ -4266,5 +4266,245 @@ index ced4721..684067e 100644
  namespace xenos {
  
 -- 
-2.55.0.windows.3
+2.56.1.windows.1
+
+
+From a8a52e1a4a37047b9840cf0a5505c6e623a040c2 Mon Sep 17 00:00:00 2001
+From: "PM.RAZOR" <hslee1659@naver.com>
+Date: Tue, 8 Dec 2026 20:24:48 +0900
+Subject: [PATCH 15/15] Vulkan: add optional extra extension and device feature
+ creation hooks
+
+---
+ include/rex/ui/vulkan/device.h    | 23 ++++++++++
+ include/rex/ui/vulkan/instance.h  |  5 +++
+ src/ui/vulkan/vulkan_device.cpp   | 71 +++++++++++++++++++++++++++++++
+ src/ui/vulkan/vulkan_instance.cpp | 27 ++++++++++++
+ 4 files changed, 126 insertions(+)
+
+diff --git a/include/rex/ui/vulkan/device.h b/include/rex/ui/vulkan/device.h
+index 947817fe..701398cb 100644
+--- a/include/rex/ui/vulkan/device.h
++++ b/include/rex/ui/vulkan/device.h
+@@ -10,8 +10,10 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <functional>
+ #include <memory>
+ #include <mutex>
++#include <string>
+ #include <vector>
+ 
+ #include <rex/ui/vulkan/instance.h>
+@@ -27,6 +29,27 @@ class VulkanDevice {
+                                                          bool with_gpu_emulation,
+                                                          bool with_swapchain);
+ 
++  struct DeviceCreateFeatureContext {
++    VkInstance instance = VK_NULL_HANDLE;
++    VkPhysicalDevice physical_device = VK_NULL_HANDLE;
++    uint32_t api_version = 0;
++    const VkPhysicalDeviceFeatures* supported_features = nullptr;
++    VkPhysicalDeviceFeatures* enabled_features = nullptr;
++    const VkPhysicalDeviceVulkan12Features* supported_features_1_2 = nullptr;
++    VkPhysicalDeviceVulkan12Features* enabled_features_1_2 = nullptr;
++    const VkPhysicalDeviceVulkan13Features* supported_features_1_3 = nullptr;
++    VkPhysicalDeviceVulkan13Features* enabled_features_1_3 = nullptr;
++    VkDeviceCreateInfo* create_info = nullptr;
++  };
++
++  using ExtraDeviceExtensionsCallback =
++      std::function<std::vector<std::string>(VkInstance, VkPhysicalDevice)>;
++  using ConfigureDeviceFeaturesCallback = std::function<void(DeviceCreateFeatureContext&)>;
++
++  // Optional hooks invoked during VulkanDevice::CreateIfSupported(). Empty by default.
++  static void SetExtraDeviceExtensionsCallback(ExtraDeviceExtensionsCallback callback);
++  static void SetConfigureDeviceFeaturesCallback(ConfigureDeviceFeaturesCallback callback);
++
+   VulkanDevice(const VulkanDevice&) = delete;
+   VulkanDevice& operator=(const VulkanDevice&) = delete;
+   VulkanDevice(VulkanDevice&&) = delete;
+diff --git a/include/rex/ui/vulkan/instance.h b/include/rex/ui/vulkan/instance.h
+index 4edde2b0..793c8b2b 100644
+--- a/include/rex/ui/vulkan/instance.h
++++ b/include/rex/ui/vulkan/instance.h
+@@ -11,6 +11,7 @@
+  */
+ 
+ #include <memory>
++#include <string>
+ #include <vector>
+ 
+ #include <rex/platform.h>
+@@ -26,6 +27,10 @@ class VulkanInstance {
+  public:
+   static std::unique_ptr<VulkanInstance> Create(bool with_surface, bool try_enable_validation);
+ 
++  // Optional extra instance extension names requested (if supported) during
++  // VulkanInstance::Create(). Empty by default.
++  static void SetExtraInstanceExtensions(std::vector<std::string> extensions);
++
+   VulkanInstance(const VulkanInstance&) = delete;
+   VulkanInstance& operator=(const VulkanInstance&) = delete;
+   VulkanInstance(VulkanInstance&&) = delete;
+diff --git a/src/ui/vulkan/vulkan_device.cpp b/src/ui/vulkan/vulkan_device.cpp
+index 8197bb46..b884af5a 100644
+--- a/src/ui/vulkan/vulkan_device.cpp
++++ b/src/ui/vulkan/vulkan_device.cpp
+@@ -11,8 +11,11 @@
+ 
+ #include <algorithm>
+ #include <cstring>
++#include <deque>
++#include <mutex>
+ #include <string>
+ #include <unordered_map>
++#include <utility>
+ #include <vector>
+ 
+ #include <rex/assert.h>
+@@ -45,6 +48,24 @@ namespace rex {
+ namespace ui {
+ namespace vulkan {
+ 
++namespace {
++
++std::mutex g_device_hooks_mutex;
++VulkanDevice::ExtraDeviceExtensionsCallback g_extra_device_extensions_callback;
++VulkanDevice::ConfigureDeviceFeaturesCallback g_configure_device_features_callback;
++
++}  // namespace
++
++void VulkanDevice::SetExtraDeviceExtensionsCallback(ExtraDeviceExtensionsCallback callback) {
++  std::lock_guard<std::mutex> lock(g_device_hooks_mutex);
++  g_extra_device_extensions_callback = std::move(callback);
++}
++
++void VulkanDevice::SetConfigureDeviceFeaturesCallback(ConfigureDeviceFeaturesCallback callback) {
++  std::lock_guard<std::mutex> lock(g_device_hooks_mutex);
++  g_configure_device_features_callback = std::move(callback);
++}
++
+ template <typename Structure, VkStructureType StructureType>
+ struct VulkanFeatures {
+   Structure supported = {StructureType};
+@@ -248,6 +269,25 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+ #undef XE_UI_VULKAN_STRUCT_PROMOTED_EXTENSION
+ #undef XE_UI_VULKAN_LOCAL_PROMOTED_EXTENSION
+ 
++  std::vector<std::string> extra_extensions;
++  {
++    ExtraDeviceExtensionsCallback extra_ext_cb;
++    {
++      std::lock_guard<std::mutex> lock(g_device_hooks_mutex);
++      extra_ext_cb = g_extra_device_extensions_callback;
++    }
++    if (extra_ext_cb) {
++      extra_extensions = extra_ext_cb(vulkan_instance->instance(), physical_device);
++    }
++  }
++  std::deque<bool> extra_extension_flags;
++  for (const std::string& ext : extra_extensions) {
++    if (!ext.empty() && requested_extensions.find(ext) == requested_extensions.end()) {
++      extra_extension_flags.push_back(false);
++      requested_extensions.emplace(ext, &extra_extension_flags.back());
++    }
++  }
++
+   std::vector<const char*> enabled_extensions;
+   {
+     uint32_t supported_extension_count = 0;
+@@ -738,6 +778,37 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+ #undef XE_UI_VULKAN_ENUM_PROPERTY_2
+ #undef XE_UI_VULKAN_FEATURE_2
+ 
++  {
++    ConfigureDeviceFeaturesCallback feature_cb;
++    {
++      std::lock_guard<std::mutex> lock(g_device_hooks_mutex);
++      feature_cb = g_configure_device_features_callback;
++    }
++    if (feature_cb) {
++      DeviceCreateFeatureContext ctx;
++      ctx.instance = vulkan_instance->instance();
++      ctx.physical_device = physical_device;
++      ctx.api_version = properties.apiVersion;
++      ctx.supported_features = &supported_features;
++      ctx.enabled_features = &enabled_features;
++      if (get_physical_device_properties2_supported &&
++          properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 2, 0)) {
++        ctx.supported_features_1_2 = &features_1_2.supported;
++        ctx.enabled_features_1_2 = &features_1_2.enabled;
++      }
++      if (get_physical_device_properties2_supported &&
++          properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 3, 0)) {
++        ctx.supported_features_1_3 = &features_1_3.supported;
++        ctx.enabled_features_1_3 = &features_1_3.enabled;
++      }
++      ctx.create_info = &device_create_info;
++      feature_cb(ctx);
++      if (ctx.enabled_features_1_2 && ctx.enabled_features_1_2->bufferDeviceAddress) {
++        REXLOG_INFO("* bufferDeviceAddress");
++      }
++    }
++  }
++
+   // Create the device.
+ 
+   const VkResult device_create_result =
+diff --git a/src/ui/vulkan/vulkan_instance.cpp b/src/ui/vulkan/vulkan_instance.cpp
+index b17002b8..8ff43a44 100644
+--- a/src/ui/vulkan/vulkan_instance.cpp
++++ b/src/ui/vulkan/vulkan_instance.cpp
+@@ -9,6 +9,8 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <deque>
++#include <mutex>
+ #include <sstream>
+ #include <string>
+ #include <unordered_map>
+@@ -31,6 +33,18 @@ namespace rex {
+ namespace ui {
+ namespace vulkan {
+ 
++namespace {
++
++std::mutex g_extra_instance_extensions_mutex;
++std::vector<std::string> g_extra_instance_extensions;
++
++}  // namespace
++
++void VulkanInstance::SetExtraInstanceExtensions(std::vector<std::string> extensions) {
++  std::lock_guard<std::mutex> lock(g_extra_instance_extensions_mutex);
++  g_extra_instance_extensions = std::move(extensions);
++}
++
+ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+                                                        const bool try_enable_validation) {
+   std::unique_ptr<VulkanInstance> vulkan_instance(new VulkanInstance());
+@@ -170,6 +184,19 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+ #endif
+   }
+ 
++  std::vector<std::string> extra_extensions;
++  {
++    std::lock_guard<std::mutex> lock(g_extra_instance_extensions_mutex);
++    extra_extensions = g_extra_instance_extensions;
++  }
++  std::deque<bool> extra_extension_flags;
++  for (const std::string& ext : extra_extensions) {
++    if (!ext.empty() && requested_extensions.find(ext) == requested_extensions.end()) {
++      extra_extension_flags.push_back(false);
++      requested_extensions.emplace(ext, &extra_extension_flags.back());
++    }
++  }
++
+   std::vector<const char*> enabled_extensions;
+ 
+   std::vector<VkExtensionProperties> supported_implementation_extensions;
+-- 
+2.56.1.windows.1
 

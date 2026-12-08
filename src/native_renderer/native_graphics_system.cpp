@@ -13,6 +13,7 @@
 #include "native_renderer/native_graphics_system.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 
 #include <rex/assert.h>
@@ -26,6 +27,7 @@
 #include <rex/thread.h>
 #include <rex/ui/windowed_app_context.h>
 
+#include "native_renderer/dlss_upscaler.h"
 #include "native_renderer/native_renderer.h"
 
 using rex::X_STATUS;  // needed by the X_STATUS_* macros
@@ -45,9 +47,21 @@ NativeGraphicsSystem::~NativeGraphicsSystem() {
 }
 
 void NativeGraphicsSystem::CreateProvider(bool with_presentation) {
+  std::string upscaler_cvar = REXCVAR_GET(ssx_native_upscaler);
+  for (char& c : upscaler_cvar) {
+    c = char(std::tolower(static_cast<unsigned char>(c)));
+  }
+  const bool want_dlss_hooks =
+      IsDlssCompiledIn() && REXCVAR_GET(ssx_native_scene_scale) > 0 && upscaler_cvar != "bilinear";
+  if (want_dlss_hooks) {
+    RegisterDlssVulkanHooks();
+  }
   provider_ = rex::ui::vulkan::VulkanProvider::Create(true, with_presentation);
   if (!provider_) {
     provider_ = rex::ui::vulkan::VulkanProvider::Create(false, with_presentation);
+  }
+  if (want_dlss_hooks) {
+    ClearDlssVulkanHooks();
   }
 }
 

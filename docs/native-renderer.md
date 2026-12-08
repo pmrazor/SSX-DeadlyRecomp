@@ -608,39 +608,67 @@ Each milestone is independently buildable, runnable, and gated by concrete exit 
      3D LUT grading, final fullscreen composite, Scaleform UI overlays (plus stencil
      clears/tests in 3D menus), and the `flags=0x300` frontbuffer resolve.
 - **Phases (DLSS-only order):**
-  - **P0 — Scene / post resolution split & upscaler hook:** Split screen-proportional
+  - **P0 — Scene / post resolution split & upscaler hook [Done]:** Split screen-proportional
     render targets into scene-class ($S_{\text{in}}$) and post/composite/UI
     ($S_{\text{out}}$) via `--ssx_native_scene_scale=0|1|2|3` (default `0` = disabled,
     identical to today). Isolate the upscale at the end-of-3D boundary behind a
     backend-neutral `Upscaler` interface (`src/native_renderer/upscaler.{h,cpp}`, with
-    `BilinearUpscaler` as the P0 placeholder; inputs: `color_in`, `depth_in`, extents,
-    plus placeholder jitter/MV/reactive/reset fields for P1–P3). Fixed-size 1× utility
-    targets stay 1×; half/quarter-res scene targets stay at $S_{\text{in}}$ (including the
-    post bloom ping-pong buffer to avoid per-frame reallocation, using linear blit on
-    cross-scale resolves). Note integer scales already align cleanly with DLSS presets
-    ($2\text{x} \to 3\text{x} \approx 0.667$ Quality at 2160p, $1\text{x} \to 2\text{x} = 0.5$
-    Performance at 1440p, $1\text{x} \to 3\text{x} = 0.333$ Ultra Performance at 2160p).
-  - **P1 — DLSS backend, sub-pixel jitter & camera motion vectors:** Add a minimal
-    SDK Vulkan extension/feature hook in `patches/rexglue-sdk-ssx-fixes.patch`
-    (`../rexglue-sdk/src/ui/vulkan/`) for NGX instance/device extensions and
-    `VkPhysicalDeviceVulkan12Features::bufferDeviceAddress`; implement `DlssUpscaler`
-    via NVIDIA NGX Vulkan (gated behind an opt-in CMake variable pointing to a local
-    DLSS SDK checkout and runtime loading of `nvngx_dlss.dll`); apply Halton sub-pixel
-    jitter to `SystemConstants::ndc_offset` and mip-LOD bias during scene draws only
-    (zeroed in post/UI); generate camera motion vectors (`VK_FORMAT_R16G16_SFLOAT`) in a
-    compute pass from resolved scene depth (`0x08524000`) and previous/current frame
-    view-projection constants (VS `c192–c195`, far terrain `c160–c167`); add user
-    presets (including optional non-integer internal extents if Balanced ~0.58× is desired).
+    `BilinearUpscaler` as the P0 placeholder).
+  - **P1 — DLSS backend, sub-pixel jitter & camera motion vectors [Implemented]:**
+    - **SDK hook (`patches/rexglue-sdk-ssx-fixes.patch`, commit 15):** Default-empty hooks on
+      `VulkanInstance` and `VulkanDevice` inject NGX-required instance extensions before
+      `vkCreateInstance`, per-physical-device extensions before `vkCreateDevice`, and
+      `VkPhysicalDeviceVulkan12Features::bufferDeviceAddress` (registered only when DLSS is
+      compiled in and enabled).
+    - **Backend (`src/native_renderer/dlss_upscaler.{h,cpp}`):** Gated on CMake
+      `-DSSX_DLSS_SDK_DIR=<path>` (`SSX_HAS_DLSS`, dynamic CRT `nvsdk_ngx_d.lib`, post-build
+      copy of `rel/nvngx_dlss.dll`). Selected via `--ssx_native_upscaler=auto|bilinear|dlss`
+      and `--ssx_native_dlss_preset=default|j|k|l|m`; uses `MVLowRes`, LDR input (no `IsHDR`),
+      standard depth (no `DepthInverted`), unjittered MVs, resets Vulkan command-buffer
+      cached bindings across NGX calls, and falls back to bilinear on init/capability failure
+      (a failed `CreateFeature` is latched per extent pair and also turns jitter / mip bias off).
+    - **Jitter & mip bias:** Halton(2,3) phase length $\max(8, \mathrm{round}(8 (S_{\text{out}}/S_{\text{in}})^2))$
+      applied via `SystemConstants::ndc_offset` only during clip-enabled screen-proportional 3D
+      scene draws (`c192..195` VP, `c160..163` Proj, or `c156..159` WVP); fullscreen post/FX
+      passes inside `kScene` and all `kPreScene`/`kPost`/UI draws stay unjittered. Sign follows
+      the DLSS guide (§3.7.2/3.7.3): the offset passed as `InJitterOffset` is the displacement
+      applied to the projection in input pixels (+Y down), so geometry moves by +jitter in the
+      Y-down host NDC. Scene pixel samplers also receive negative `mipLodBias`
+      ($\log_2(S_{\text{in}}/S_{\text{out}}) - 1$). Jitter and bias are only applied while the
+      history is usable, i.e. the previous frame captured a camera ViewProj: scenes without one
+      (title menus, the World Tour globe, whose shaders only use a combined WVP) reset every
+      frame, so they render unjittered and DLSS acts as a spatial upscaler there.
+    - **Camera motion vectors (`src/native_renderer/motion_vector_shaders.h`):** Compute pass
+      at $S_{\text{in}}$ writing `VK_FORMAT_R16G16_SFLOAT` from scene depth and CPU `double`
+      $\text{inv}(\text{VP}_{\text{cur}}) \cdot \text{VP}_{\text{prev}}$ (`VS c192..195`,
+      fallback `c164..167 * c160..163`). Uses resolved `R32_SFLOAT` scene depth when present
+      (races, resolved after foliage at `#888`), falling back to the 1× scene depth RT
+      (`D32_SFLOAT_S8_UINT`, `depth_only_view`, transitioned to `SHADER_READ_ONLY_OPTIMAL`)
+      for 3D menus that do not resolve depth. Triggers `reset = true` on camera/FOV/extent jumps
+      or when the scene phase was absent on the prior frame. Every 600 swaps the log reports
+      `NativeRenderer: upscaler=... upscales= upscale_failures= resets= (no_vp= no_history= cut=)
+      jittered_draws=`.
+    - **Measured (RTX 4070, `race_start.txt`, transformer default preset):** 2160p native
+      ($S_{\text{in}} = S_{\text{out}}$) 53-58 fps / 17.3-18.8 ms GPU; 2160p with
+      `--ssx_native_scene_scale=2` bilinear 87-94 fps / 9.8-10.6 ms, DLSS Quality ~70 fps /
+      13.3 ms (DLSS ~2.85 ms, camera MVs ~0.05 ms); `scene_scale=1` DLSS Ultra Performance
+      ~99 fps / 9.3-9.5 ms (DLSS ~3.45 ms); 1440p `scene_scale=1` DLSS Performance ~136 fps /
+      6.2 ms (DLSS ~1.85 ms). DLSS Quality at 2160p is therefore ~1.3-1.4× faster on the GPU than
+      native, at the edge of exit criterion 2. Races reset history only at camera cuts (~20 per
+      race); `m2_checkpoints.txt` SSIM vs native 0.978-0.997 with zero failed draws/resolves.
+    - **Known P1 limitations:** distant terrain drawn with its own depth mapping gets wrong
+      camera MVs; the CPU-skinned rider and other moving objects have no object MVs (P2);
+      scenes without a captured ViewProj get no temporal accumulation. With the validation
+      layer on, NGX reports `VUID-vkDestroyImage-image-01000` / `VUID-vkDestroyBuffer-buffer-00922`
+      on its own resources at process exit: `ReXApp::OnClosing` hard-exits without renderer
+      teardown, and the NGX DLL frees its resources on unload while GPU work is in flight.
   - **P2 — Per-draw object motion vectors:** Emit per-draw object motion vectors for
     dynamic and skinned meshes (e.g., rider — CPU-skinned with ping-pong vertex
     buffers — boarders, dynamic props) via a vertex-shader position-history path writing
     screen-space velocities into the MV buffer so fast motion does not ghost.
-  - **P3 — Reactive/transparency masks, discontinuity resets & polish:** Generate
-    reactive/transparency masks for post-tonemap LDR foliage and soft/full-res particles
-    (or evaluate moving upscale pre-particles if beneficial), trigger `reset = true` on
-    camera cuts, replays, menu/race switches, and view-projection jumps, and fall back
-    transparently to bilinear/native when NGX/RTX hardware or `nvngx_dlss.dll` is
-    unavailable.
+  - **P3 — Reactive/transparency masks & polish:** Generate reactive/transparency masks for
+    post-tonemap LDR foliage and soft/full-res particles (or evaluate moving upscale
+    pre-particles if beneficial).
 - **Exit criteria:**
   1. At 1440p (Performance/Quality) and 2160p (Quality/Performance), image stability and
      edge detail on foliage, horizon lines, and rider silhouettes meet or exceed native
@@ -704,5 +732,5 @@ Keep `src/d3d_trace.cpp` operational in both `xenos` and `native` modes and add 
 - Safety counters: post-init `CP_RB_WPTR` writes, EDRAM un-cleared alias warnings, unhandled format/flag traps.
 
 ### 8.3 RenderDoc, Vulkan Validation & GPU Debug Labels
-- **Vulkan Validation:** Run all milestone gates with `--vulkan_validation=true` (zero errors required to pass M1–M4).
+- **Vulkan Validation:** Run all milestone gates with `--vulkan_validation_enabled=true` (zero errors required to pass M1–M4).
 - **RenderDoc / Metal GPU Capture:** Keep the existing `--renderdoc_capture_swap=N` (`-1` = F11) workflow. Emit `VK_EXT_debug_utils` labels (`vkCmdBeginDebugUtilsLabelEXT` / `vkCmdEndDebugUtilsLabelEXT`) around `Clear`, `Resolve -> <fmt> <w>x<h> [L<lv> S<sl>]`, `Draw #<n> (VS=<hash> PS=<hash>)`, and `Swap` so RenderDoc (Windows/Linux) and Xcode Metal GPU Capture (macOS) display clear guest-level pass hierarchies.

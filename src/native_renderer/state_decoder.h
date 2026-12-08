@@ -95,6 +95,8 @@ class StateDecoder {
     bool image_view_format_swizzle = true;
     rex::graphics::draw_util::ViewportInfo viewport{};
     rex::graphics::reg::RB_DEPTHCONTROL normalized_depth_control{};
+    float jitter_ndc_x = 0.0f;
+    float jitter_ndc_y = 0.0f;
   };
   void BuildSystemConstants(const SystemConstantInputs& in,
                             rex::graphics::SpirvShaderTranslator::SystemConstants& out) const;
