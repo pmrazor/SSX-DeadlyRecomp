@@ -567,24 +567,17 @@ std::string ShaderManager::ValidateUcodeForAnalysis(std::span<const uint32_t> wo
 }
 
 void ShaderManager::EnsureTranslatorLocked() {
-  if (translator_1x_) {
+  if (translators_[0]) {
     return;
   }
   rex::graphics::SpirvShaderTranslator::Features features =
       vulkan_device_ ? rex::graphics::SpirvShaderTranslator::Features(vulkan_device_)
                      : rex::graphics::SpirvShaderTranslator::Features(false);
-  // Keep a dedicated 1x translator for unscaled utility/shadow draws alongside the scaled one.
-  translator_1x_ = std::make_unique<rex::graphics::SpirvShaderTranslator>(
+  // Create the 1x translator upfront; scaled translators (2x, 3x) are created on demand so
+  // mixed scene/output scales (e.g. 2x scene + 3x post) each use their exact factor.
+  translators_[0] = std::make_unique<rex::graphics::SpirvShaderTranslator>(
       features, /*native_2x_msaa_with_attachments=*/false,
       /*native_2x_msaa_no_attachments=*/false, /*edram_fragment_shader_interlock=*/false, 1u, 1u);
-  if (scale_x_ > 1u || scale_y_ > 1u) {
-    translator_scaled_ = std::make_unique<rex::graphics::SpirvShaderTranslator>(
-        features, /*native_2x_msaa_with_attachments=*/false,
-        /*native_2x_msaa_no_attachments=*/false, /*edram_fragment_shader_interlock=*/false,
-        scale_x_, scale_y_);
-  } else {
-    translator_scaled_.reset();
-  }
   spirv_tools_ = std::make_unique<rex::ui::vulkan::SpirvToolsContext>();
   spirv_tools_ok_ = spirv_tools_->Initialize(features.spirv_version);
   if (!spirv_tools_ok_) {
@@ -595,10 +588,17 @@ void ShaderManager::EnsureTranslatorLocked() {
 rex::graphics::SpirvShaderTranslator& ShaderManager::GetTranslatorLocked(uint32_t scale_x,
                                                                           uint32_t scale_y) {
   EnsureTranslatorLocked();
-  if ((scale_x > 1u || scale_y > 1u) && translator_scaled_) {
-    return *translator_scaled_;
+  const uint32_t s = std::clamp(std::max(scale_x, scale_y), 1u, 3u);
+  auto& slot = translators_[s - 1u];
+  if (!slot) {
+    rex::graphics::SpirvShaderTranslator::Features features =
+        vulkan_device_ ? rex::graphics::SpirvShaderTranslator::Features(vulkan_device_)
+                       : rex::graphics::SpirvShaderTranslator::Features(false);
+    slot = std::make_unique<rex::graphics::SpirvShaderTranslator>(
+        features, /*native_2x_msaa_with_attachments=*/false,
+        /*native_2x_msaa_no_attachments=*/false, /*edram_fragment_shader_interlock=*/false, s, s);
   }
-  return *translator_1x_;
+  return *slot;
 }
 
 void ShaderManager::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_device, uint32_t scale_x,
@@ -613,8 +613,9 @@ void ShaderManager::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devic
                 "the depth-only fragment shader");
   }
   // Re-create translators if device features weren't known yet or scale changed.
-  translator_1x_.reset();
-  translator_scaled_.reset();
+  for (auto& t : translators_) {
+    t.reset();
+  }
   analyzed_shaders_.clear();
   depth_only_ps_spirv_.clear();
   if (spirv_tools_) {
@@ -632,8 +633,9 @@ void ShaderManager::Shutdown() {
     spirv_tools_.reset();
   }
   spirv_tools_ok_ = false;
-  translator_1x_.reset();
-  translator_scaled_.reset();
+  for (auto& t : translators_) {
+    t.reset();
+  }
   vulkan_device_ = nullptr;
   last_vs_variant_ = nullptr;
   vs_variants_.clear();
@@ -1182,9 +1184,8 @@ bool ShaderManager::ResolveDrawShaders(uint8_t* base, uint32_t dev,
 
   std::lock_guard lock(mutex_);
   EnsureTranslatorLocked();
-  const bool use_scaled = (draw_scale_x > 1u || draw_scale_y > 1u) && translator_scaled_;
-  const uint32_t eff_sx = use_scaled ? scale_x_ : 1u;
-  const uint32_t eff_sy = use_scaled ? scale_y_ : 1u;
+  const uint32_t eff_sx = draw_scale_x ? std::clamp(draw_scale_x, 1u, 3u) : 1u;
+  const uint32_t eff_sy = draw_scale_y ? std::clamp(draw_scale_y, 1u, 3u) : 1u;
   rex::graphics::SpirvShaderTranslator& translator = GetTranslatorLocked(eff_sx, eff_sy);
 
   auto vs = GetOrRegisterVsLocked(base, vs_addr, 0u);
@@ -1315,7 +1316,7 @@ bool ShaderManager::ResolveDrawShaders(uint8_t* base, uint32_t dev,
     const auto mode = DepthStencilMode::kEarlyHint;
     auto it = depth_only_ps_spirv_.find(uint32_t(mode));
     if (it == depth_only_ps_spirv_.end()) {
-      std::vector<uint8_t> bin = translator_1x_->CreateDepthOnlyFragmentShader(mode);
+      std::vector<uint8_t> bin = translators_[0]->CreateDepthOnlyFragmentShader(mode);
       if (bin.size() >= 20 && (bin.size() % 4u) == 0u) {
         std::vector<uint32_t> words(bin.size() / 4u);
         std::memcpy(words.data(), bin.data(), bin.size());

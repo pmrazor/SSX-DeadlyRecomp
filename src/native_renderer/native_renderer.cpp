@@ -82,6 +82,13 @@ REXCVAR_DEFINE_STRING(
     "Overridden if --ssx_resolution_scale is explicitly set.")
     .allowed({"720p", "1080p", "1440p", "2160p"})
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(
+    ssx_native_scene_scale, 0, "SSX",
+    "Native renderer: internal resolution scale for 3D scene render targets "
+    "(0 = same as output scale, 1 = 720p, 2 = 1440p, 3 = 2160p; clamped below "
+    "the output scale). Post-FX, composite, and HUD/UI render at the output scale.")
+    .range(0, 3)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace ssx::native {
 
@@ -310,16 +317,56 @@ bool NativeRenderer::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devi
         "(only the clear color will be presented)");
   }
 
+  const uint32_t requested_scene_scale =
+      uint32_t(std::clamp(REXCVAR_GET(ssx_native_scene_scale), 0, 3));
+  if (requested_scene_scale == 0u || requested_scene_scale >= render_scale_) {
+    scene_scale_ = render_scale_;
+    scene_split_active_ = false;
+    upscaler_.reset();
+    if (requested_scene_scale >= render_scale_ && requested_scene_scale > 0u) {
+      REXLOG_INFO(
+          "NativeRenderer: --ssx_native_scene_scale={} >= output scale {}x; scene split disabled",
+          requested_scene_scale, render_scale_);
+    }
+  } else {
+    scene_scale_ = requested_scene_scale;
+    scene_split_active_ = true;
+    upscaler_ = std::make_unique<BilinearUpscaler>();
+    if (!upscaler_->Initialize(vulkan_device_)) {
+      REXLOG_ERROR("NativeRenderer: Failed to initialize upscaler; scene split disabled");
+      upscaler_.reset();
+      scene_scale_ = render_scale_;
+      scene_split_active_ = false;
+    }
+  }
+  frame_phase_ = FramePhase::kPreScene;
+  seen_hdr_in_frame_ = false;
+  has_pending_scene_color_ = false;
+  has_scene_depth_ = false;
+  last_scene_depth_rt_ = nullptr;
+
   initialized_ = true;
   ShaderManager::Get().Initialize(vulkan_device_, render_scale_, render_scale_);
-  REXLOG_INFO(
-      "NativeRenderer: Initialized (scale={}x, preset={}, present={}x{}, dynamic_rendering={}, "
-      "shared_memory_bindings={}, ring={} x {} MiB, draws={})",
-      render_scale_, explicit_scale ? "explicit_scale" : res_preset,
-      present_override_w_ ? present_override_w_ : 1280u * render_scale_,
-      present_override_h_ ? present_override_h_ : 720u * render_scale_, draws_supported_,
-      shared_memory_binding_count, kSubmissionSlotCount, kRingSlotSize >> 20,
-      REXCVAR_GET(ssx_native_draws));
+  if (scene_split_active_) {
+    REXLOG_INFO(
+        "NativeRenderer: Initialized (scale={}x, scene_scale={}x, upscaler={}, preset={}, "
+        "present={}x{}, dynamic_rendering={}, shared_memory_bindings={}, ring={} x {} MiB, draws={})",
+        render_scale_, scene_scale_, upscaler_ ? upscaler_->Name() : "none",
+        explicit_scale ? "explicit_scale" : res_preset,
+        present_override_w_ ? present_override_w_ : 1280u * render_scale_,
+        present_override_h_ ? present_override_h_ : 720u * render_scale_, draws_supported_,
+        shared_memory_binding_count, kSubmissionSlotCount, kRingSlotSize >> 20,
+        REXCVAR_GET(ssx_native_draws));
+  } else {
+    REXLOG_INFO(
+        "NativeRenderer: Initialized (scale={}x, preset={}, present={}x{}, dynamic_rendering={}, "
+        "shared_memory_bindings={}, ring={} x {} MiB, draws={})",
+        render_scale_, explicit_scale ? "explicit_scale" : res_preset,
+        present_override_w_ ? present_override_w_ : 1280u * render_scale_,
+        present_override_h_ ? present_override_h_ : 720u * render_scale_, draws_supported_,
+        shared_memory_binding_count, kSubmissionSlotCount, kRingSlotSize >> 20,
+        REXCVAR_GET(ssx_native_draws));
+  }
   return true;
 }
 
@@ -560,7 +607,7 @@ void NativeRenderer::InitializeShaderStorage(const std::filesystem::path& cache_
     REXLOG_INFO("NativeRenderer: no cache directory; persistent shader cache disabled");
     return;
   }
-  ShaderStorage::Get().Start(dir, vulkan_device_, pipeline_cache_.get(), render_scale_);
+  ShaderStorage::Get().Start(dir, vulkan_device_, pipeline_cache_.get(), render_scale_, scene_scale_);
 }
 
 void NativeRenderer::FlushForExit() {
@@ -610,6 +657,10 @@ void NativeRenderer::Shutdown() {
   }
   GpuTiming().CollectAll();
   GpuTiming().Shutdown();
+  if (upscaler_) {
+    upscaler_->Shutdown();
+    upscaler_.reset();
+  }
   if (texture_manager_) {
     texture_manager_->SetPreRecordHook(nullptr);
     texture_manager_->Shutdown();
@@ -1886,6 +1937,12 @@ void NativeRenderer::Swap(uint8_t* base, uint32_t dev, uint32_t frontbuffer) {
     perf_last_swap_ns_ = now_ns;
   }
   frame_draws_ = 0;
+  frame_phase_ = FramePhase::kPreScene;
+  seen_hdr_in_frame_ = false;
+  has_pending_scene_color_ = false;
+  pending_scene_color_base_ = 0;
+  has_scene_depth_ = false;
+  last_scene_depth_rt_ = nullptr;
   // --ssx_native_gpu_timing reports once per second independently of
   // --ssx_native_perf_stats. Averages are over collected submissions, so the
   // few frames still in flight in other slots do not skew the result.
@@ -2147,6 +2204,11 @@ void NativeRenderer::LogSummary() const {
         stats_.submissions, stats_.presents_frontbuffer, stats_.presents_fallback,
         inline_vs_const_syncs_.load(std::memory_order_relaxed),
         inline_ps_const_syncs_.load(std::memory_order_relaxed));
+    if (scene_split_active_) {
+      REXLOG_INFO("  scene/post split: {}x -> {}x ({}) upscales={} upscale_failures={}",
+                  scene_scale_, render_scale_, upscaler_ ? upscaler_->Name() : "none",
+                  stats_.upscales, stats_.upscale_failures);
+    }
     for (size_t i = 0; i < stats_.prim_counts.size(); ++i) {
       if (stats_.prim_counts[i]) {
         REXLOG_INFO("  prim type {}: {} draws", i, stats_.prim_counts[i]);

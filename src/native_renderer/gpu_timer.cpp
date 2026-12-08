@@ -326,16 +326,21 @@ bool GpuTimer::TakeReport(std::string& summary_line, std::string& top_passes_lin
   const double other_ms = std::max(span_ms - bracketed_ms, 0.0);
   const double pass_count =
       category_count(GpuCategory::kDrawPass) + category_count(GpuCategory::kClearPass);
+  const std::string upscale_part =
+      pending_count_[size_t(GpuCategory::kUpscale)] > 0
+          ? fmt::format("upscale={:.2f} (N={:.1f}) ", category_ms(GpuCategory::kUpscale),
+                        category_count(GpuCategory::kUpscale))
+          : std::string();
   summary_line = fmt::format(
       "NativeRenderer gpu: frame={:.2f} ms passes={:.2f} (N={:.1f}) resolves={:.2f} (N={:.1f}) "
       "transfers={:.2f} (N={:.1f}) texload={:.2f} (N={:.1f}) present={:.2f} (N={:.1f}) "
-      "other={:.2f} bracketed={:.2f}",
+      "{}other={:.2f} bracketed={:.2f}",
       span_ms, category_ms(GpuCategory::kDrawPass) + category_ms(GpuCategory::kClearPass),
       pass_count, category_ms(GpuCategory::kResolve), category_count(GpuCategory::kResolve),
       category_ms(GpuCategory::kTransfer), category_count(GpuCategory::kTransfer),
       category_ms(GpuCategory::kTextureLoad), category_count(GpuCategory::kTextureLoad),
-      category_ms(GpuCategory::kPresent), category_count(GpuCategory::kPresent), other_ms,
-      bracketed_ms);
+      category_ms(GpuCategory::kPresent), category_count(GpuCategory::kPresent), upscale_part,
+      other_ms, bracketed_ms);
 
   if (!pending_passes_.empty()) {
     std::vector<std::pair<const std::string*, const PassAggregate*>> sorted;

@@ -35,6 +35,7 @@ enum class GpuCategory : uint32_t {
   kTransfer,
   kTextureLoad,
   kPresent,
+  kUpscale,
   kCount,
 };
 

@@ -29,6 +29,7 @@ set(SSX_SOURCES
     src/native_renderer/texture_manager.cpp
     src/native_renderer/shader_manager.cpp
     src/native_renderer/shader_storage.cpp
+    src/native_renderer/upscaler.cpp
     src/native_renderer/d3d_hooks.cpp
 )
 

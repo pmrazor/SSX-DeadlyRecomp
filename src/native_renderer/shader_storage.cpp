@@ -4,6 +4,7 @@
 #include "native_renderer/shader_storage.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -203,7 +204,7 @@ ShaderStorage& ShaderStorage::Get() {
 
 void ShaderStorage::Start(const std::filesystem::path& dir,
                           const rex::ui::vulkan::VulkanDevice* device,
-                          PipelineCache* pipeline_cache, uint32_t scale) {
+                          PipelineCache* pipeline_cache, uint32_t scale, uint32_t scene_scale) {
   if (!REXCVAR_GET(ssx_native_shader_cache)) {
     REXLOG_INFO("ShaderStorage: persistent shader cache disabled (--ssx_native_shader_cache)");
     return;
@@ -223,6 +224,7 @@ void ShaderStorage::Start(const std::filesystem::path& dir,
   device_ = device;
   pipeline_cache_ = pipeline_cache;
   scale_ = scale ? scale : 1u;
+  scene_scale_ = (scene_scale >= 1u && scene_scale < scale_) ? scene_scale : scale_;
   device->vulkan_instance()->functions().vkGetPhysicalDeviceProperties(device->physical_device(),
                                                                        &device_props_);
   {
@@ -543,8 +545,7 @@ void ShaderStorage::PrewarmMain() {
   {
     std::lock_guard lock(mutex_);
     for (const ShaderRecordKey& key : shader_order_) {
-      const bool usable = (key.scale_x == 1 && key.scale_y == 1) ||
-                          (key.scale_x == scale_ && key.scale_y == scale_);
+      const bool usable = key.scale_x == key.scale_y && IsActiveScale(key.scale_x);
       if (!usable) {
         ++skipped_shaders;
         continue;
@@ -581,11 +582,12 @@ void ShaderStorage::PrewarmMain() {
   {
     std::atomic<size_t> next{0};
     auto worker = [&](uint32_t worker_index) {
-      std::unique_ptr<SpirvShaderTranslator> tr_1x, tr_scaled;
+      std::array<std::unique_ptr<SpirvShaderTranslator>, 3> trs;
       auto translator_for = [&](uint32_t sx, uint32_t sy) -> SpirvShaderTranslator& {
-        auto& slot = (sx > 1u || sy > 1u) ? tr_scaled : tr_1x;
+        const uint32_t s = std::clamp(std::max(sx, sy), 1u, 3u);
+        auto& slot = trs[s - 1u];
         if (!slot) {
-          slot = std::make_unique<SpirvShaderTranslator>(features, false, false, false, sx, sy);
+          slot = std::make_unique<SpirvShaderTranslator>(features, false, false, false, s, s);
         }
         return *slot;
       };
@@ -691,7 +693,7 @@ void ShaderStorage::PrewarmMain() {
   for (const auto& entry : pipeline_work) {
     const StablePipelineKey& key = entry.first;
     const uint8_t s = entry.second;
-    const bool evaluable = s == 0 || s == 1 || s == scale_;
+    const bool evaluable = s == 0 || IsActiveScale(s);
     if (modules.count(key.vs_hash) && modules.count(key.ps_hash)) {
       runnable.push_back(entry);
     } else if (evaluable && s != 0) {

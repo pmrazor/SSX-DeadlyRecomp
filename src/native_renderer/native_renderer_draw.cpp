@@ -238,6 +238,29 @@ SamplerKey BuildSamplerKey(const xenos::xe_gpu_texture_fetch_t& fetch,
                         min_linear, mip_linear, mip_base_map, mip_min_level, uint32_t(aniso));
 }
 
+bool IsHdrColorFormat(xenos::ColorRenderTargetFormat fmt) noexcept {
+  switch (fmt) {
+    case xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT:
+    case xenos::ColorRenderTargetFormat::k_16_16_FLOAT:
+    case xenos::ColorRenderTargetFormat::k_16_16_16_16_FLOAT:
+    case xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16:
+      return true;
+    default:
+      return false;
+  }
+}
+
+SurfaceSize ReadClampedSurfaceSize(uint8_t* base, uint32_t pitch, uint32_t surf_addr) noexcept {
+  SurfaceSize sz = StateDecoder::ReadSurfaceSize(base, surf_addr);
+  if (sz.width == 0 || sz.width > 8192u) {
+    sz.width = pitch;
+  }
+  if (sz.height == 0 || sz.height > 8192u) {
+    sz.height = 720u;
+  }
+  return sz;
+}
+
 }  // namespace
 
 const NativeRenderer::DrawShaderEntry* NativeRenderer::ResolveCachedDrawShadersLocked(
@@ -566,6 +589,155 @@ void NativeRenderer::ExecuteDrawLocked(const DrawRequest& req, uint64_t enter_ns
   }
 }
 
+uint32_t NativeRenderer::ActiveScreenScaleLocked() const noexcept {
+  return (scene_split_active_ && frame_phase_ == FramePhase::kScene) ? scene_scale_
+                                                                     : render_scale_;
+}
+
+void NativeRenderer::MaybeEnterScenePhaseForClearOrResolveLocked(uint8_t* base, uint32_t dev,
+                                                                 bool check_depth,
+                                                                 bool check_color) {
+  if (!scene_split_active_ || frame_phase_ != FramePhase::kPreScene) {
+    return;
+  }
+  const auto& regs = state_decoder_->regs();
+  const uint32_t pitch = regs.Get<reg::RB_SURFACE_INFO>().surface_pitch;
+  if (pitch == 0) {
+    return;
+  }
+  if (check_depth) {
+    const uint32_t ds = LoadGuestU32(base, dev + dev_offsets::kDepthStencil);
+    if (IsPlausibleGuestAddr(ds)) {
+      const SurfaceSize sz = ReadClampedSurfaceSize(base, pitch, ds);
+      if (IsScreenProportionalSize(sz.width, sz.height)) {
+        frame_phase_ = FramePhase::kScene;
+        return;
+      }
+    }
+  }
+  if (check_color) {
+    const uint32_t rt0 = LoadGuestU32(base, dev + dev_offsets::kRenderTarget0);
+    if (IsPlausibleGuestAddr(rt0)) {
+      const SurfaceSize sz = ReadClampedSurfaceSize(base, pitch, rt0);
+      if (IsScreenProportionalSize(sz.width, sz.height)) {
+        const bool is_hdr = IsHdrColorFormat(regs.Get<reg::RB_COLOR_INFO>().color_format);
+        const bool is_sub_output = (sz.width < 1280u || sz.height < 720u);
+        if (is_hdr || is_sub_output) {
+          frame_phase_ = FramePhase::kScene;
+          if (is_hdr) {
+            seen_hdr_in_frame_ = true;
+          }
+        }
+      }
+    }
+  }
+}
+
+void NativeRenderer::UpdatePhaseForDrawLocked(
+    uint8_t* base, uint32_t dev, const StateDecoder& sd,
+    const rex::graphics::SpirvShader* ps_shader, bool need_color, bool need_depth,
+    const rex::graphics::reg::RB_DEPTHCONTROL& normalized_depth, VkCommandBuffer cmd) {
+  if (!scene_split_active_) {
+    return;
+  }
+  const auto& regs = sd.regs();
+  const bool color_is_hdr =
+      need_color && IsHdrColorFormat(regs.Get<reg::RB_COLOR_INFO>().color_format);
+
+  if (frame_phase_ == FramePhase::kPreScene) {
+    const uint32_t pitch = regs.Get<reg::RB_SURFACE_INFO>().surface_pitch;
+    if (pitch == 0) {
+      return;
+    }
+    const uint32_t rt0 = LoadGuestU32(base, dev + dev_offsets::kRenderTarget0);
+    const uint32_t ds = LoadGuestU32(base, dev + dev_offsets::kDepthStencil);
+    const uint32_t check_addr =
+        (need_color && IsPlausibleGuestAddr(rt0)) ? rt0 : (IsPlausibleGuestAddr(ds) ? ds : 0u);
+    if (!check_addr) {
+      return;
+    }
+    const SurfaceSize sz = ReadClampedSurfaceSize(base, pitch, check_addr);
+    if (!IsScreenProportionalSize(sz.width, sz.height)) {
+      return;
+    }
+    const bool is_depth_3d = need_depth && normalized_depth.z_enable != 0;
+    const bool is_sub_output = (sz.width < 1280u || sz.height < 720u);
+    if (color_is_hdr || is_depth_3d || is_sub_output) {
+      frame_phase_ = FramePhase::kScene;
+      if (color_is_hdr) {
+        seen_hdr_in_frame_ = true;
+      }
+    }
+    return;
+  }
+
+  if (frame_phase_ == FramePhase::kScene) {
+    if (color_is_hdr) {
+      seen_hdr_in_frame_ = true;
+    }
+    if (has_pending_scene_color_ && !need_depth && ps_shader) {
+      for (const auto& tb : ps_shader->GetTextureBindingsAfterTranslation()) {
+        const xenos::xe_gpu_texture_fetch_t fetch = sd.GetTextureFetch(tb.fetch_constant);
+        if (fetch.type == xenos::FetchConstantType::kTexture &&
+            fetch.base_address == pending_scene_color_base_) {
+          RunEndOfSceneUpscaleLocked(cmd);
+          break;
+        }
+      }
+    }
+  }
+}
+
+bool NativeRenderer::RunEndOfSceneUpscaleLocked(VkCommandBuffer cmd) {
+  if (!scene_split_active_ || !upscaler_ || !texture_manager_ || !has_pending_scene_color_) {
+    return false;
+  }
+  EndRenderingLocked(PassEnd::kTargets);
+  frame_phase_ = FramePhase::kPost;
+
+  UpscaleInputs inputs{};
+  inputs.cmd = cmd;
+  if (!texture_manager_->PrepareUpscale(pending_scene_color_key_, {render_scale_, render_scale_},
+                                        has_scene_depth_ ? &last_scene_depth_key_ : nullptr,
+                                        inputs)) {
+    has_pending_scene_color_ = false;
+    ++stats_.upscale_failures;
+    return false;
+  }
+  if (inputs.depth_in == VK_NULL_HANDLE && last_scene_depth_rt_ &&
+      last_scene_depth_rt_->depth_only_view != VK_NULL_HANDLE &&
+      last_scene_depth_rt_->width == inputs.input_extent.width &&
+      last_scene_depth_rt_->height == inputs.input_extent.height) {
+    inputs.depth_in = last_scene_depth_rt_->image;
+    inputs.depth_in_view = last_scene_depth_rt_->depth_only_view;
+    inputs.depth_in_format = last_scene_depth_rt_->format;
+    inputs.depth_in_layout = last_scene_depth_rt_->layout;
+  }
+
+  const bool gpu_timing = GpuTiming().enabled();
+  if (gpu_timing) {
+    GpuTiming().Begin(cmd, GpuCategory::kUpscale, "upscale");
+  }
+  const bool ok = upscaler_->Execute(inputs);
+  if (gpu_timing) {
+    GpuTiming().End(cmd);
+  }
+
+  if (ok) {
+    texture_manager_->FinishUpscale(pending_scene_color_key_, open_submission_);
+    ++stats_.upscales;
+    if (ShouldLogDrawsLocked()) {
+      REXLOG_INFO("upscale f{} {}x{} -> {}x{} ({})", frame_index_, inputs.input_extent.width,
+                  inputs.input_extent.height, inputs.output_extent.width,
+                  inputs.output_extent.height, upscaler_->Name());
+    }
+  } else {
+    ++stats_.upscale_failures;
+  }
+  has_pending_scene_color_ = false;
+  return ok;
+}
+
 bool NativeRenderer::GetBoundRenderTargetsLocked(uint8_t* base, uint32_t dev, bool need_color,
                                                  bool need_depth, RenderTarget*& color_out,
                                                  RenderTarget*& depth_out) {
@@ -608,6 +780,7 @@ bool NativeRenderer::GetBoundRenderTargetsLocked(uint8_t* base, uint32_t dev, bo
     }
     return size;
   };
+  const uint32_t active_scale = ActiveScreenScaleLocked();
   if (need_color) {
     const uint32_t rt0 = LoadGuestU32(base, dev + dev_offsets::kRenderTarget0);
     if (IsPlausibleGuestAddr(rt0)) {
@@ -621,6 +794,9 @@ bool NativeRenderer::GetBoundRenderTargetsLocked(uint8_t* base, uint32_t dev, bo
       key.is_depth = 0;
       key.width = size.width;
       key.height = size.height;
+      key.scale = (scene_split_active_ && IsScreenProportionalSize(size.width, size.height))
+                      ? active_scale
+                      : 0u;
       color_out = get_or_create(key, last_color_rt_key_, last_color_rt_);
     }
   }
@@ -637,6 +813,9 @@ bool NativeRenderer::GetBoundRenderTargetsLocked(uint8_t* base, uint32_t dev, bo
       key.is_depth = 1;
       key.width = size.width;
       key.height = size.height;
+      key.scale = (scene_split_active_ && IsScreenProportionalSize(size.width, size.height))
+                      ? active_scale
+                      : 0u;
       depth_out = get_or_create(key, last_depth_rt_key_, last_depth_rt_);
     }
   }
@@ -679,7 +858,7 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
   }
 
   sd.Load(base, dev);
-  RtScale draw_scale = PeekBoundDrawScale(base, dev, sd.regs(), render_scale_);
+  RtScale draw_scale = PeekBoundDrawScale(base, dev, sd.regs(), ActiveScreenScaleLocked());
   lap.Mark(PerfStage::kStateDecode);
 
   std::optional<uint8_t> override_stride;
@@ -778,6 +957,8 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
   lap.Mark(PerfStage::kDrawOther);
   SubmissionSlot& slot = slots_[current_slot_];
   VkCommandBuffer cmd = slot.cmd;
+
+  UpdatePhaseForDrawLocked(base, dev, sd, ps.shader, need_color, need_depth, normalized_depth, cmd);
 
   RenderTarget* color_rt = nullptr;
   RenderTarget* depth_rt = nullptr;
@@ -1617,10 +1798,11 @@ void NativeRenderer::ClearF(uint8_t* base, uint32_t dev, uint32_t flags, uint32_
   if (!BeginCommandsLocked()) {
     return;
   }
-  RenderTarget* color_rt = nullptr;
-  RenderTarget* depth_rt = nullptr;
   const bool want_color = (flags & 0xFu) != 0;
   const bool want_depth = (flags & 0x30u) != 0;
+  MaybeEnterScenePhaseForClearOrResolveLocked(base, dev, (flags & 0x10u) != 0, want_color);
+  RenderTarget* color_rt = nullptr;
+  RenderTarget* depth_rt = nullptr;
   if (!GetBoundRenderTargetsLocked(base, dev, want_color, want_depth, color_rt, depth_rt)) {
     return;
   }
@@ -1871,6 +2053,9 @@ void NativeRenderer::Resolve(uint8_t* base, uint32_t dev, uint32_t flags, uint32
     }
     return;
   }
+  if ((flags & 0x300u) == 0u) {
+    MaybeEnterScenePhaseForClearOrResolveLocked(base, dev, is_depth, has_dest && !is_depth);
+  }
   const bool unsupported_color_rt = !is_depth && (flags & 0x3u) != 0;
   if (unsupported_color_rt &&
       warned_keys_.insert(0x410000000ull | (flags & 0x3u)).second) {
@@ -1965,21 +2150,71 @@ void NativeRenderer::Resolve(uint8_t* base, uint32_t dev, uint32_t flags, uint32
           req.sample_scale = MsaaSampleScale(src->key.msaa);
           req.sample_select = (flags >> 4) & 7u;
         }
+        if (scene_split_active_) {
+          if (frame_phase_ == FramePhase::kScene && !is_depth &&
+              IsHdrColorFormat(xenos::ColorRenderTargetFormat(src->key.format))) {
+            seen_hdr_in_frame_ = true;
+          }
+          if (fetch.dimension != xenos::DataDimension::k2DOrStacked || fetch_extent.depth != 1u ||
+              !IsScreenProportionalSize(fetch_extent.width, fetch_extent.height)) {
+            req.dst_scale = {1u, 1u};
+          } else if (frame_phase_ == FramePhase::kScene) {
+            req.dst_scale = {scene_scale_, scene_scale_};
+          } else if (fetch_extent.width < 1120u || fetch_extent.height < 584u) {
+            // Post-phase bloom blur ping-pong (320x180 / 280x146): keep at scene_scale_ to avoid
+            // recreating the texture image every frame while linear-blitting across scales.
+            req.dst_scale = {scene_scale_, scene_scale_};
+          } else {
+            req.dst_scale = {render_scale_, render_scale_};
+          }
+        }
         req.guest_src_x = gx1;
         req.guest_src_y = gy1;
         req.guest_width = uint32_t(gx2 - gx1);
         req.guest_height = uint32_t(gy2 - gy1);
         req.guest_dst_x = dx;
         req.guest_dst_y = dy;
+        const bool stage_scene_color =
+            scene_split_active_ && frame_phase_ == FramePhase::kScene && seen_hdr_in_frame_ &&
+            !is_depth && (flags & 0x300u) == 0u && level == 0u && slice == 0u &&
+            fetch.dimension == xenos::DataDimension::k2DOrStacked && fetch_extent.depth == 1u &&
+            fetch_extent.width >= 1120u && fetch_extent.height >= 584u &&
+            fetch_extent.width == src->guest_width && fetch_extent.height == src->guest_height &&
+            (src->key.format == uint32_t(xenos::ColorRenderTargetFormat::k_8_8_8_8) ||
+             src->key.format == uint32_t(xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA));
         // GPU timestamp around the resolve copy / blit (the command buffer has
         // no active render pass here).
         const bool gpu_timing = GpuTiming().enabled();
         if (gpu_timing) {
           GpuTiming().Begin(cmd, GpuCategory::kResolve, "resolve");
         }
-        const bool ok = texture_manager_->RecordResolveCopy(req, cmd, open_submission_);
+        bool ok = false;
+        TextureKey staged_key{};
+        if (stage_scene_color) {
+          ok = texture_manager_->RecordSceneColorStagingResolve(req, {scene_scale_, scene_scale_},
+                                                                cmd, staged_key);
+        } else {
+          ok = texture_manager_->RecordResolveCopy(req, cmd, open_submission_);
+        }
         if (gpu_timing) {
           GpuTiming().End(cmd);
+        }
+        if (ok && stage_scene_color) {
+          has_pending_scene_color_ = true;
+          pending_scene_color_key_ = staged_key;
+          pending_scene_color_base_ = fetch.base_address;
+        } else if (ok && scene_split_active_ && frame_phase_ == FramePhase::kScene && is_depth &&
+                   level == 0u && slice == 0u && fetch_extent.width >= 1120u &&
+                   fetch_extent.height >= 584u) {
+          TextureKey depth_key{};
+          if (texture_manager_->TryBuildTextureKey(fetch, depth_key)) {
+            last_scene_depth_key_ = depth_key;
+            has_scene_depth_ = true;
+          }
+          last_scene_depth_rt_ = src;
+        } else if (scene_split_active_ && frame_phase_ == FramePhase::kScene &&
+                   (flags & 0x300u) != 0u) {
+          frame_phase_ = FramePhase::kPost;
         }
         if (!pass_merge_) {
           // Otherwise the source stays in TRANSFER_SRC until the next pass that binds it

@@ -35,7 +35,8 @@
 | `src/native_renderer/pipeline_cache.{h,cpp}` | Descriptor set/pipeline layouts, SPIR-V `VkShaderModule` (de-duplicated by SPIR-V hash), `VkSampler`, and graphics `VkPipeline` cache (backed by a `VkPipelineCache`; `StablePipelineKey` run-independent pipeline identity, pre-warmed pipeline map adopted on the first draw-path miss, `GuestCreationStats` guest-thread translation/module/pipeline counters) |
 | `src/native_renderer/shader_storage.{h,cpp}` | Persistent shader/pipeline cache and startup pre-warm (`ShaderStorage`, `--ssx_native_shader_cache`, `--ssx_native_shader_cache_dir`): records translated guest ucode + modification values and created pipelines in `shaders.bin`, saves the `VkPipelineCache` as `pipelines.vkc` (device/driver/UUID-checked), re-translates and re-creates them on worker threads from `InitializeShaderStorage` before the guest starts; atomic saves every 30 s when dirty and at shutdown |
 | `src/native_renderer/vk_extra_functions.h` | Extra device-level Vulkan functions (`vkCmdCopyImage`, `vkCmdBlitImage`, `vkCmdResolveImage`, `vkCmdClearDepthStencilImage`, `vkCmdWriteTimestamp`, `vkGetQueryPoolResults`, pipeline-cache functions) |
-| `src/native_renderer/texture_manager.{h,cpp}` | Native Vulkan texture manager (`TextureManager`: Xenos fetch decode, SDK `texture_load_*` compute untiling, image cache with physical-memory write-watch invalidation of CPU-written textures (`--ssx_native_texture_watch`, `--ssx_native_texture_stats`, `--ssx_native_texture_fetch_diag`), color and depth resolve copies (incl. EDRAM-alias 2:1 sample downsample blits) with failure breakdown, `--ssx_native_texture_dump` PNG readback test, `--ssx_native_resolve_dump` resolve readback) |
+| `src/native_renderer/texture_manager.{h,cpp}` | Native Vulkan texture manager (`TextureManager`: Xenos fetch decode, SDK `texture_load_*` compute untiling, image cache with physical-memory write-watch invalidation of CPU-written textures (`--ssx_native_texture_watch`, `--ssx_native_texture_stats`, `--ssx_native_texture_fetch_diag`), color and depth resolve copies (incl. EDRAM-alias 2:1 sample downsample blits) with failure breakdown, scene-color staging and upscale target prep for `--ssx_native_scene_scale`, `--ssx_native_texture_dump` PNG readback test, `--ssx_native_resolve_dump` resolve readback) |
+| `src/native_renderer/upscaler.{h,cpp}` | Backend-neutral scene-to-output upscaler interface (`Upscaler`, `UpscaleInputs`, and P0 `BilinearUpscaler` placeholder used at the end-of-3D boundary when `--ssx_native_scene_scale` splits scene and post resolutions) |
 | `src/native_renderer/shader_manager.{h,cpp}` | Guest VS/PS/VDecl registry, host XDK vfetch/interpolator patcher, `SpirvShaderTranslator` SPIR-V cache, `--ssx_native_shader_test` & `--ssx_native_vs_patch_test` |
 | `src/native_renderer/d3d_hooks.{h,cpp}` | Consolidated guest D3D9 hooks shared between `--ssx_renderer=native`, `--ssx_native_vs_patch_test`, and `--ssx_d3d_trace` |
 | `src/d3d_trace.h`, `src/d3d_trace.cpp` | Optional runtime D3D9 call trace (`--ssx_d3d_trace`, writes `ssx_d3d_trace.txt`) |
@@ -83,6 +84,9 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
 - Main cvars (full table in README "Options"): `--ssx_renderer=xenos|native`
   (default `xenos`), `--ssx_resolution=720p|1080p|1440p|2160p` (default `720p`; `1080p` renders at 2x and downscales to 1920x1080),
   `--ssx_resolution_scale=1|2|3` (default `1`; overrides `--ssx_resolution` when explicitly set),
+  `--ssx_native_scene_scale=0|1|2|3` (default `0`, init-only; `0` = same as output scale,
+  `1`..`3` = 3D scene scale when lower than output scale while post-FX, composite, and HUD/UI
+  render at the output scale),
   `--ssx_render_fps` (default 60,
   0 = uncapped), `--ssx_present_interval` (guest vblanks per flip),
   `--video_mode_refresh_rate` (240 → 120 fps), `--resolution_scale=2`,

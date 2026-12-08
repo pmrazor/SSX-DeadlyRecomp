@@ -318,8 +318,7 @@ class ShaderManager {
   const rex::ui::vulkan::VulkanDevice* vulkan_device_ = nullptr;
   uint32_t scale_x_ = 1;
   uint32_t scale_y_ = 1;
-  std::unique_ptr<rex::graphics::SpirvShaderTranslator> translator_1x_;
-  std::unique_ptr<rex::graphics::SpirvShaderTranslator> translator_scaled_;
+  std::array<std::unique_ptr<rex::graphics::SpirvShaderTranslator>, 3> translators_;
   std::unique_ptr<rex::ui::vulkan::SpirvToolsContext> spirv_tools_;
   bool spirv_tools_ok_ = false;
   // --ssx_native_debug_null_ps (diagnostic): use the depth-only PS for every draw.

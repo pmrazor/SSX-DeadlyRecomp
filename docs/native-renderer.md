@@ -588,6 +588,90 @@ Each milestone is independently buildable, runnable, and gated by concrete exit 
   - **Shader compilation:** no shader-compilation hitches after warm-up with the shader
     cache (met).
 
+### M5 — DLSS
+- **Goal:** NVIDIA DLSS Super Resolution on Windows Vulkan so 2160p and 1440p render the
+  3D scene at a lower internal resolution while post-FX, HUD, and Scaleform menus remain
+  sharp at full output resolution. **DLSS only** on Windows/NVIDIA; no FSR or other
+  cross-vendor upscaler backends will be implemented, though the upscaler hook stays
+  backend-neutral so a future macOS MetalFX backend can reuse the same inputs.
+- **Frame boundary (verified on races and 3D menus):**
+  1. Fixed 1× world/utility passes (shadow cascades `1024×1024`, `128×128` casters,
+     `16×16` luminance, snow-trail `128×128` → `128×128×256` volume) run first at 1×.
+  2. 3D scene phase renders at input scale $S_{\text{in}}$: depth pre-pass, G-buffer
+     normals, lighting accumulation, `k_2_10_10_10_FLOAT` HDR (plus `640×360` 4× MSAA
+     alias downsample and `320×180` luminance/bloom extract), tonemapping into
+     `k_8_8_8_8`, post-tonemap LDR foliage/geometry with scene depth, half-res
+     `640×360` / quarter-res `320×180` particles, and full-res particles, ending at the
+     scene-size `k_8_8_8_8` resolve into `0xB6900DC0` (`base=0x0818C000`).
+  3. Post-FX, composite, and Scaleform HUD/UI run at output scale $S_{\text{out}}$:
+     3-tap fullscreen sharpen/filter, `320×180` H/V bloom blur, bloom composite + `32³`
+     3D LUT grading, final fullscreen composite, Scaleform UI overlays (plus stencil
+     clears/tests in 3D menus), and the `flags=0x300` frontbuffer resolve.
+- **Phases (DLSS-only order):**
+  - **P0 — Scene / post resolution split & upscaler hook:** Split screen-proportional
+    render targets into scene-class ($S_{\text{in}}$) and post/composite/UI
+    ($S_{\text{out}}$) via `--ssx_native_scene_scale=0|1|2|3` (default `0` = disabled,
+    identical to today). Isolate the upscale at the end-of-3D boundary behind a
+    backend-neutral `Upscaler` interface (`src/native_renderer/upscaler.{h,cpp}`, with
+    `BilinearUpscaler` as the P0 placeholder; inputs: `color_in`, `depth_in`, extents,
+    plus placeholder jitter/MV/reactive/reset fields for P1–P3). Fixed-size 1× utility
+    targets stay 1×; half/quarter-res scene targets stay at $S_{\text{in}}$ (including the
+    post bloom ping-pong buffer to avoid per-frame reallocation, using linear blit on
+    cross-scale resolves). Note integer scales already align cleanly with DLSS presets
+    ($2\text{x} \to 3\text{x} \approx 0.667$ Quality at 2160p, $1\text{x} \to 2\text{x} = 0.5$
+    Performance at 1440p, $1\text{x} \to 3\text{x} = 0.333$ Ultra Performance at 2160p).
+  - **P1 — DLSS backend, sub-pixel jitter & camera motion vectors:** Add a minimal
+    SDK Vulkan extension/feature hook in `patches/rexglue-sdk-ssx-fixes.patch`
+    (`../rexglue-sdk/src/ui/vulkan/`) for NGX instance/device extensions and
+    `VkPhysicalDeviceVulkan12Features::bufferDeviceAddress`; implement `DlssUpscaler`
+    via NVIDIA NGX Vulkan (gated behind an opt-in CMake variable pointing to a local
+    DLSS SDK checkout and runtime loading of `nvngx_dlss.dll`); apply Halton sub-pixel
+    jitter to `SystemConstants::ndc_offset` and mip-LOD bias during scene draws only
+    (zeroed in post/UI); generate camera motion vectors (`VK_FORMAT_R16G16_SFLOAT`) in a
+    compute pass from resolved scene depth (`0x08524000`) and previous/current frame
+    view-projection constants (VS `c192–c195`, far terrain `c160–c167`); add user
+    presets (including optional non-integer internal extents if Balanced ~0.58× is desired).
+  - **P2 — Per-draw object motion vectors:** Emit per-draw object motion vectors for
+    dynamic and skinned meshes (e.g., rider — CPU-skinned with ping-pong vertex
+    buffers — boarders, dynamic props) via a vertex-shader position-history path writing
+    screen-space velocities into the MV buffer so fast motion does not ghost.
+  - **P3 — Reactive/transparency masks, discontinuity resets & polish:** Generate
+    reactive/transparency masks for post-tonemap LDR foliage and soft/full-res particles
+    (or evaluate moving upscale pre-particles if beneficial), trigger `reset = true` on
+    camera cuts, replays, menu/race switches, and view-projection jumps, and fall back
+    transparently to bilinear/native when NGX/RTX hardware or `nvngx_dlss.dll` is
+    unavailable.
+- **Exit criteria:**
+  1. At 1440p (Performance/Quality) and 2160p (Quality/Performance), image stability and
+     edge detail on foliage, horizon lines, and rider silhouettes meet or exceed native
+     integer scaling, while bloom, 3D LUT, HUD, and Scaleform UI stay razor-sharp at
+     $S_{\text{out}}$ with zero offset, edge garbage, or motion ghosting.
+  2. Significant GPU frame-time reduction on RTX hardware at 2160p (target ≥1.4× GPU
+     speedup / 120 fps at 2160p Quality on RTX 4070-class GPUs).
+  3. Clean fallback and zero missing-DLL crashes when DLSS SDK is omitted at build time
+     or when `nvngx_dlss.dll` / RTX GPU is absent at runtime (incl. macOS/Linux builds).
+  4. Zero failed draws/resolves (`NativeRenderer draw summary`) and zero new Vulkan
+     validation errors across `m2_checkpoints.txt` and `race_start.txt`.
+- **Risks & Licensing:**
+  - **SDK Vulkan extension injection:** NGX requires instance extensions before
+    `vkCreateInstance` (`NVSDK_NGX_VULKAN_GetFeatureInstanceExtensionRequirements`) and
+    per-physical-device extensions + `bufferDeviceAddress` right before `vkCreateDevice`
+    (`NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements(instance, physical_device, ...)`).
+    Currently `VulkanInstance::Create`, `VulkanDevice::CreateIfSupported`, and
+    `VulkanProvider::Create` in `../rexglue-sdk/src/ui/vulkan/` hardcode extension lists.
+    Mitigation: add an optional hooks/config struct (default empty so `rexgpu-xenos` is
+    untouched) in `patches/rexglue-sdk-ssx-fixes.patch`.
+  - **DLSS SDK licensing / redistribution:** Proprietary DLSS headers, import libraries,
+    and `nvngx_dlss.dll` must **never** be committed to this public repository.
+    Mitigation: compile DLSS support only when `-DSSX_DLSS_SDK_DIR=<local checkout>` is
+    provided, load `nvngx_dlss.dll` dynamically at runtime (adjacent to `ssx.exe` or via
+    NVIDIA driver NGX store), and document how users obtain the redistributable DLL from
+    NVIDIA's DLSS SDK.
+  - **LDR input & CPU-skinned geometry:** The end-of-3D resolve is post-tonemap LDR
+    `k_8_8_8_8` (`IsHDR = 0` in NGX) with post-tonemap transparents/particles already
+    composited, and the rider's ping-pong CPU-skinned VBs complicate vertex matching for
+    per-draw motion vectors; addressed in P2 and P3.
+
 ---
 
 ## 7. Risks & Open Questions

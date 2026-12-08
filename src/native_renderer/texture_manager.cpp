@@ -2,6 +2,7 @@
 
 #include "native_renderer/texture_manager.h"
 #include "native_renderer/gpu_timer.h"
+#include "native_renderer/upscaler.h"
 #include "native_renderer/vk_extra_functions.h"
 
 #include <algorithm>
@@ -777,6 +778,11 @@ void TextureManager::Shutdown() {
   }
   textures_.clear();
   fast_resolve_.fill({});
+  rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyImageView, device, scene_staging_.view);
+  if (vma_allocator_ != VK_NULL_HANDLE && scene_staging_.image != VK_NULL_HANDLE) {
+    vmaDestroyImage(vma_allocator_, scene_staging_.image, scene_staging_.allocation);
+  }
+  scene_staging_ = SceneColorStaging{};
 
   for (DeferredDestroyBuffer& buf : deferred_destroy_buffers_) {
     rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device, buf.buffer);
@@ -1678,14 +1684,15 @@ bool TextureManager::IsSignedVersionSeparateForFormat(const TextureKey& key) con
 
 TextureManager::TextureEntry* TextureManager::FindOrCreateEntry(const TextureKey& key,
                                                                  RtScale desired_scale,
-                                                                 bool exact_scale) {
+                                                                 bool exact_scale,
+                                                                 VkImageUsageFlags extra_usage) {
   desired_scale.x = std::max(desired_scale.x, 1u);
   desired_scale.y = std::max(desired_scale.y, 1u);
   auto it = textures_.find(key);
-  const bool recreating = (it != textures_.end()) && exact_scale &&
-                          (it->second.scale_x != desired_scale.x ||
-                           it->second.scale_y != desired_scale.y);
-  if (it != textures_.end() && !recreating) {
+  const bool scale_mismatch = (it != textures_.end()) && exact_scale &&
+                              (it->second.scale_x != desired_scale.x ||
+                               it->second.scale_y != desired_scale.y);
+  if (it != textures_.end() && !scale_mismatch && extra_usage == 0u) {
     return &it->second;
   }
 
@@ -1706,6 +1713,31 @@ TextureManager::TextureEntry* TextureManager::FindOrCreateEntry(const TextureKey
   }
   if (formats[0] == VK_FORMAT_UNDEFINED) {
     return nullptr;
+  }
+
+  VkFormatProperties fmt_props{};
+  vulkan_device_->vulkan_instance()->functions().vkGetPhysicalDeviceFormatProperties(
+      vulkan_device_->physical_device(), formats[0], &fmt_props);
+  const bool supports_transfer_src =
+      (fmt_props.optimalTilingFeatures & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) != 0;
+  const bool supports_storage =
+      (fmt_props.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
+  VkImageUsageFlags wanted_extra = 0;
+  if (supports_transfer_src &&
+      (readback_enabled_ || (extra_usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0)) {
+    wanted_extra |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+  }
+  if (supports_storage && (extra_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0) {
+    wanted_extra |= VK_IMAGE_USAGE_STORAGE_BIT;
+  }
+  if (it != textures_.end()) {
+    wanted_extra |= it->second.extra_usage;
+  }
+  const bool usage_missing =
+      (it != textures_.end()) && ((it->second.extra_usage & wanted_extra) != wanted_extra);
+  const bool recreating = (it != textures_.end()) && (scale_mismatch || usage_missing);
+  if (it != textures_.end() && !recreating) {
+    return &it->second;
   }
 
   const texture_util::TextureGuestLayout guest_layout =
@@ -1754,12 +1786,6 @@ TextureManager::TextureEntry* TextureManager::FindOrCreateEntry(const TextureKey
   const uint32_t host_w = key.GetWidth() * desired_scale.x;
   const uint32_t host_h = key.GetHeight() * desired_scale.y;
 
-  VkFormatProperties fmt_props{};
-  vulkan_device_->vulkan_instance()->functions().vkGetPhysicalDeviceFormatProperties(
-      vulkan_device_->physical_device(), formats[0], &fmt_props);
-  const bool supports_transfer_src =
-      (fmt_props.optimalTilingFeatures & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) != 0;
-
   VkImageCreateInfo image_info{};
   image_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
   if (formats[1] != VK_FORMAT_UNDEFINED) {
@@ -1777,10 +1803,7 @@ TextureManager::TextureEntry* TextureManager::FindOrCreateEntry(const TextureKey
   image_info.arrayLayers = is_3d ? 1u : depth_or_layers;
   image_info.samples = VK_SAMPLE_COUNT_1_BIT;
   image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
-  image_info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-  if (readback_enabled_ && supports_transfer_src) {
-    image_info.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-  }
+  image_info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | wanted_extra;
   image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
@@ -1830,6 +1853,8 @@ TextureManager::TextureEntry* TextureManager::FindOrCreateEntry(const TextureKey
     entry.host_height = host_h;
     entry.scale_x = uint8_t(desired_scale.x);
     entry.scale_y = uint8_t(desired_scale.y);
+    entry.extra_usage = wanted_extra;
+    entry.supports_transfer_src = supports_transfer_src;
     entry.current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     entry.uploaded = false;
     entry.invalidated = true;
@@ -1854,6 +1879,7 @@ TextureManager::TextureEntry* TextureManager::FindOrCreateEntry(const TextureKey
   entry.host_height = host_h;
   entry.scale_x = uint8_t(desired_scale.x);
   entry.scale_y = uint8_t(desired_scale.y);
+  entry.extra_usage = wanted_extra;
 
   if (REXCVAR_GET(ssx_native_texture_stats)) {
     REXLOG_INFO(
@@ -3319,6 +3345,12 @@ RtScale TextureManager::GetResolvedTextureScale(const TextureKey& key) const noe
   return {resolution_scale_, resolution_scale_};
 }
 
+bool TextureManager::TryBuildTextureKey(const xenos::xe_gpu_texture_fetch_t& fetch,
+                                        TextureKey& key_out) const {
+  uint8_t signs = 0;
+  return BuildTextureKey(fetch, key_out, signs);
+}
+
 bool TextureManager::IsGpuResident(const xenos::xe_gpu_texture_fetch_t& fetch) const {
   TextureKey key;
   uint8_t signs = 0;
@@ -3417,7 +3449,10 @@ bool TextureManager::RecordResolveCopy(const ResolveCopyRequest& req, VkCommandB
     return fail(ResolveFailureReason::kInvalidDestFetch, raw_dst_fmt, VK_FORMAT_UNDEFINED, fetch_w,
                 fetch_h);
   }
-  const RtScale dst_scale = GetResolvedTextureScale(key);
+  const RtScale dst_scale = (req.dst_scale.x > 0u && req.dst_scale.y > 0u)
+                                ? RtScale{std::clamp(req.dst_scale.x, 1u, 3u),
+                                          std::clamp(req.dst_scale.y, 1u, 3u)}
+                                : GetResolvedTextureScale(key);
   TextureEntry* entry = FindOrCreateEntry(key, dst_scale, /*exact_scale=*/true);
   if (!entry) {
     const auto& host_pair = GetHostFormatPair(key);
@@ -3518,6 +3553,9 @@ bool TextureManager::RecordResolveCopy(const ResolveCopyRequest& req, VkCommandB
 
   const bool same_host_extent =
       (host_src.width == host_dst.width && host_src.height == host_dst.height);
+  if (!alias_downsample && !same_host_extent && src_is_color) {
+    blit_filter = VK_FILTER_LINEAR;
+  }
   const uint32_t src_bytes = HostFormatTexelBytes(req.src_format);
   const uint32_t dst_bytes = HostFormatTexelBytes(dst_format);
   enum class Mode { kCopy, kResolve, kBlit, kDepthBufferCopy, kNone } mode = Mode::kNone;
@@ -3708,6 +3746,243 @@ bool TextureManager::RecordResolveCopy(const ResolveCopyRequest& req, VkCommandB
   entry->last_usage_submission = submission;
   ++resolve_copies_;
   return true;
+}
+
+bool TextureManager::RecordSceneColorStagingResolve(const ResolveCopyRequest& req,
+                                                    RtScale staging_scale, VkCommandBuffer cmd,
+                                                    TextureKey& out_key) {
+  if (!initialized_ || cmd == VK_NULL_HANDLE || req.src_image == VK_NULL_HANDLE ||
+      req.src_multisampled || (req.src_aspect & VK_IMAGE_ASPECT_COLOR_BIT) == 0 ||
+      req.guest_width == 0 || req.guest_height == 0) {
+    return false;
+  }
+  TextureKey key;
+  uint8_t signs = 0;
+  if (!BuildTextureKey(req.fetch, key, signs) ||
+      key.dimension != xenos::DataDimension::k2DOrStacked || key.GetDepthOrArraySize() != 1u ||
+      req.level != 0u || req.slice != 0u) {
+    return false;
+  }
+  const auto& host_pair = GetHostFormatPair(key);
+  VkFormat dst_format = host_pair.format_unsigned.format != VK_FORMAT_UNDEFINED
+                            ? host_pair.format_unsigned.format
+                            : host_pair.format_signed.format;
+  if (dst_format == VK_FORMAT_UNDEFINED) {
+    return false;
+  }
+
+  const uint32_t sx = std::max(staging_scale.x, 1u);
+  const uint32_t sy = std::max(staging_scale.y, 1u);
+  const uint32_t dst_w = key.GetWidth();
+  const uint32_t dst_h = key.GetHeight();
+  if (req.guest_dst_x < 0 || req.guest_dst_y < 0 || uint32_t(req.guest_dst_x) >= dst_w ||
+      uint32_t(req.guest_dst_y) >= dst_h) {
+    return false;
+  }
+  const uint32_t copy_guest_w = std::min(req.guest_width, dst_w - uint32_t(req.guest_dst_x));
+  const uint32_t copy_guest_h = std::min(req.guest_height, dst_h - uint32_t(req.guest_dst_y));
+  const HostRect2D host_src = ScaleGuestRectToHost(
+      req.guest_src_x, req.guest_src_y, req.guest_src_x + int32_t(copy_guest_w),
+      req.guest_src_y + int32_t(copy_guest_h), req.src_guest_width, req.src_guest_height,
+      req.src_scale);
+  const HostRect2D host_dst = ScaleGuestRectToHost(
+      req.guest_dst_x, req.guest_dst_y, req.guest_dst_x + int32_t(copy_guest_w),
+      req.guest_dst_y + int32_t(copy_guest_h), dst_w, dst_h, {sx, sy});
+  if (!host_src.width || !host_src.height || !host_dst.width || !host_dst.height) {
+    return false;
+  }
+
+  const uint32_t host_w = dst_w * sx;
+  const uint32_t host_h = dst_h * sy;
+  if (scene_staging_.image == VK_NULL_HANDLE || scene_staging_.width != host_w ||
+      scene_staging_.height != host_h || scene_staging_.format != dst_format) {
+    if (scene_staging_.image != VK_NULL_HANDLE) {
+      DeferredDestroyImage old_img{};
+      old_img.image = scene_staging_.image;
+      old_img.allocation = scene_staging_.allocation;
+      if (scene_staging_.view != VK_NULL_HANDLE) {
+        old_img.views.push_back(scene_staging_.view);
+      }
+      old_img.submission_index =
+          submission_tracker_ ? submission_tracker_->GetCurrentSubmission() : 0u;
+      deferred_destroy_images_.push_back(std::move(old_img));
+      scene_staging_ = SceneColorStaging{};
+    }
+
+    VkImageCreateInfo image_info{};
+    image_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    image_info.imageType = VK_IMAGE_TYPE_2D;
+    image_info.format = dst_format;
+    image_info.extent = {host_w, host_h, 1};
+    image_info.mipLevels = 1;
+    image_info.arrayLayers = 1;
+    image_info.samples = VK_SAMPLE_COUNT_1_BIT;
+    image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    image_info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                       VK_IMAGE_USAGE_SAMPLED_BIT;
+    image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VmaAllocationCreateInfo alloc_info{};
+    alloc_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    if (vmaCreateImage(vma_allocator_, &image_info, &alloc_info, &scene_staging_.image,
+                       &scene_staging_.allocation, nullptr) != VK_SUCCESS) {
+      REXLOG_ERROR("TextureManager: failed to create scene staging image ({}x{} fmt={})", host_w,
+                   host_h, uint32_t(dst_format));
+      scene_staging_ = SceneColorStaging{};
+      return false;
+    }
+
+    VkImageViewCreateInfo view_info{};
+    view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    view_info.image = scene_staging_.image;
+    view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view_info.format = dst_format;
+    view_info.subresourceRange = rex::ui::vulkan::util::InitializeSubresourceRange();
+    if (vulkan_device_->functions().vkCreateImageView(vulkan_device_->device(), &view_info, nullptr,
+                                                      &scene_staging_.view) != VK_SUCCESS) {
+      REXLOG_ERROR("TextureManager: failed to create scene staging view");
+      vmaDestroyImage(vma_allocator_, scene_staging_.image, scene_staging_.allocation);
+      scene_staging_ = SceneColorStaging{};
+      return false;
+    }
+    scene_staging_.format = dst_format;
+    scene_staging_.width = host_w;
+    scene_staging_.height = host_h;
+    scene_staging_.current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+  }
+
+  const auto& dfn = vulkan_device_->functions();
+  const VkPipelineStageFlags to_dst_src_stage =
+      scene_staging_.current_layout == VK_IMAGE_LAYOUT_UNDEFINED
+          ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+          : (VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+  VkImageMemoryBarrier to_dst{};
+  to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+  to_dst.srcAccessMask =
+      scene_staging_.current_layout == VK_IMAGE_LAYOUT_UNDEFINED
+          ? 0u
+          : (VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
+  to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  to_dst.oldLayout = scene_staging_.current_layout;
+  to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+  to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  to_dst.image = scene_staging_.image;
+  to_dst.subresourceRange = rex::ui::vulkan::util::InitializeSubresourceRange();
+  dfn.vkCmdPipelineBarrier(cmd, to_dst_src_stage, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                           nullptr, 1, &to_dst);
+
+  const VkImageSubresourceLayers layer0{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  if (req.src_format == dst_format && host_src.width == host_dst.width &&
+      host_src.height == host_dst.height) {
+    VkImageCopy region{};
+    region.srcSubresource = layer0;
+    region.srcOffset = {host_src.x, host_src.y, 0};
+    region.dstSubresource = layer0;
+    region.dstOffset = {host_dst.x, host_dst.y, 0};
+    region.extent = {host_src.width, host_src.height, 1};
+    ExtraVk().vkCmdCopyImage(cmd, req.src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                             scene_staging_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                             &region);
+  } else {
+    VkFormatProperties src_props{};
+    vulkan_device_->vulkan_instance()->functions().vkGetPhysicalDeviceFormatProperties(
+        vulkan_device_->physical_device(), req.src_format, &src_props);
+    const VkFilter filter =
+        (src_props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)
+            ? VK_FILTER_LINEAR
+            : VK_FILTER_NEAREST;
+    VkImageBlit region{};
+    region.srcSubresource = layer0;
+    region.srcOffsets[0] = {host_src.x, host_src.y, 0};
+    region.srcOffsets[1] = {host_src.x + int32_t(host_src.width),
+                            host_src.y + int32_t(host_src.height), 1};
+    region.dstSubresource = layer0;
+    region.dstOffsets[0] = {host_dst.x, host_dst.y, 0};
+    region.dstOffsets[1] = {host_dst.x + int32_t(host_dst.width),
+                            host_dst.y + int32_t(host_dst.height), 1};
+    ExtraVk().vkCmdBlitImage(cmd, req.src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                             scene_staging_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                             &region, filter);
+  }
+
+  VkImageMemoryBarrier to_src = to_dst;
+  to_src.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  to_src.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+  to_src.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+  to_src.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+  dfn.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                           0, nullptr, 0, nullptr, 1, &to_src);
+
+  scene_staging_.current_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+  scene_staging_.resolved_rb_swapped =
+      ((req.fetch.swizzle & 7u) == 2u && ((req.fetch.swizzle >> 6) & 7u) == 0u);
+  ++resolve_copies_;
+  out_key = key;
+  return true;
+}
+
+bool TextureManager::PrepareUpscale(const TextureKey& color_key, RtScale out_scale,
+                                    const TextureKey* optional_depth_key,
+                                    UpscaleInputs& out_inputs) {
+  if (!initialized_ || scene_staging_.image == VK_NULL_HANDLE) {
+    return false;
+  }
+  TextureEntry* out_entry =
+      FindOrCreateEntry(color_key, out_scale, /*exact_scale=*/true,
+                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
+  if (!out_entry) {
+    return false;
+  }
+  const VkImageView out_view =
+      GetOrCreateView(*out_entry, false, xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA, false);
+  if (out_view == VK_NULL_HANDLE) {
+    return false;
+  }
+
+  out_inputs.color_in = scene_staging_.image;
+  out_inputs.color_in_view = scene_staging_.view;
+  out_inputs.color_in_format = scene_staging_.format;
+  out_inputs.color_in_layout = scene_staging_.current_layout;
+  out_inputs.input_extent = {scene_staging_.width, scene_staging_.height};
+
+  out_inputs.color_out = out_entry->image;
+  out_inputs.color_out_view = out_view;
+  out_inputs.color_out_format = out_entry->image_format;
+  out_inputs.color_out_layout = out_entry->current_layout;
+  out_inputs.output_extent = {out_entry->host_width, out_entry->host_height};
+
+  if (optional_depth_key) {
+    if (auto it = textures_.find(*optional_depth_key);
+        it != textures_.end() && it->second.gpu_resident &&
+        it->second.host_width == scene_staging_.width &&
+        it->second.host_height == scene_staging_.height) {
+      const VkImageView depth_view =
+          GetOrCreateView(it->second, false, xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA, false);
+      if (depth_view != VK_NULL_HANDLE) {
+        out_inputs.depth_in = it->second.image;
+        out_inputs.depth_in_view = depth_view;
+        out_inputs.depth_in_format = it->second.image_format;
+        out_inputs.depth_in_layout = it->second.current_layout;
+      }
+    }
+  }
+  return true;
+}
+
+void TextureManager::FinishUpscale(const TextureKey& color_key, uint64_t submission) {
+  auto it = textures_.find(color_key);
+  if (it == textures_.end()) {
+    return;
+  }
+  TextureEntry& entry = it->second;
+  entry.current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  entry.gpu_resident = true;
+  entry.resolved_rb_swapped = scene_staging_.resolved_rb_swapped;
+  entry.uploaded = true;
+  entry.invalidated = false;
+  entry.last_usage_submission = submission;
 }
 
 namespace {

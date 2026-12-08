@@ -38,6 +38,8 @@ REXCVAR_DECLARE(bool, ssx_native_texture_fetch_diag);
 
 namespace ssx::native {
 
+struct UpscaleInputs;
+
 struct TextureKey {
   uint32_t base_page : 17;                           // Physical 4 KiB page (bits 0..16)
   rex::graphics::xenos::DataDimension dimension : 2;  // 1D / 2DOrStacked / 3D / Cube
@@ -150,6 +152,8 @@ class TextureManager {
   void Shutdown();
   uint32_t resolution_scale() const noexcept { return resolution_scale_; }
   RtScale GetResolvedTextureScale(const TextureKey& key) const noexcept;
+  bool TryBuildTextureKey(const rex::graphics::xenos::xe_gpu_texture_fetch_t& fetch,
+                          TextureKey& key_out) const;
 
   // Advances the frame counter for per-frame content-hash validation and reclaims
   // completed staging buffers / descriptor sets.
@@ -251,6 +255,8 @@ class TextureManager {
     uint32_t src_guest_width = 0;
     uint32_t src_guest_height = 0;
     RtScale src_scale{1u, 1u};
+    // Optional explicit destination scale (0 = use GetResolvedTextureScale(key)).
+    RtScale dst_scale{0u, 0u};
     int32_t guest_src_x = 0;
     int32_t guest_src_y = 0;
     uint32_t guest_width = 0;
@@ -268,6 +274,13 @@ class TextureManager {
   static const char* ResolveFailureReasonName(ResolveFailureReason reason) noexcept;
 
   bool RecordResolveCopy(const ResolveCopyRequest& req, VkCommandBuffer cmd, uint64_t submission);
+  // Copies/blits the finished scene-scale RT into a persistent S_in staging image for upscaling.
+  bool RecordSceneColorStagingResolve(const ResolveCopyRequest& req, RtScale staging_scale,
+                                      VkCommandBuffer cmd, TextureKey& out_key);
+  // Populates `out_inputs` from `scene_staging_` -> output-scale TextureEntry for `color_key`.
+  bool PrepareUpscale(const TextureKey& color_key, RtScale out_scale,
+                      const TextureKey* optional_depth_key, UpscaleInputs& out_inputs);
+  void FinishUpscale(const TextureKey& color_key, uint64_t submission);
   void RecordResolveFailure(const ResolveFailureKey& key);
 
   uint64_t resolve_copies() const { return resolve_copies_; }
@@ -328,6 +341,7 @@ class TextureManager {
     uint32_t host_height = 0;
     uint8_t scale_x = 1;
     uint8_t scale_y = 1;
+    VkImageUsageFlags extra_usage = 0;
     uint64_t last_dump_attempt_hash = 0;
     bool dump_attempted = false;
   };
@@ -374,7 +388,7 @@ class TextureManager {
   bool IsSignedVersionSeparateForFormat(const TextureKey& key) const;
 
   TextureEntry* FindOrCreateEntry(const TextureKey& key, RtScale desired_scale = {1u, 1u},
-                                  bool exact_scale = false);
+                                  bool exact_scale = false, VkImageUsageFlags extra_usage = 0);
   VkImageView GetOrCreateView(TextureEntry& entry, bool is_signed, uint32_t host_swizzle,
                               bool is_array);
 
@@ -468,6 +482,20 @@ class TextureManager {
   std::deque<DeferredDestroyImage> deferred_destroy_images_;
 
   std::unordered_map<TextureKey, TextureEntry, TextureKey::Hasher> textures_;
+
+  // Persistent S_in staging image written by RecordSceneColorStagingResolve and consumed by
+  // Upscaler::Execute when scene/post resolution splitting is active.
+  struct SceneColorStaging {
+    VkImage image = VK_NULL_HANDLE;
+    VmaAllocation allocation = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    VkImageLayout current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    bool resolved_rb_swapped = false;
+  };
+  SceneColorStaging scene_staging_;
 
   // Direct-mapped cache of recent ResolveFetchConstant results keyed by the raw fetch
   // constant. The fetch -> TextureKey mapping is pure and entries live until shutdown, so

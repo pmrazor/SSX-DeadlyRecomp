@@ -53,7 +53,7 @@ class ShaderStorage {
   // Loads the cache from `dir` and starts the pre-warm workers. Call with the renderer's
   // gpu_mutex_ held and before the first guest draw (the VkPipelineCache is replaced).
   void Start(const std::filesystem::path& dir, const rex::ui::vulkan::VulkanDevice* device,
-             PipelineCache* pipeline_cache, uint32_t scale);
+             PipelineCache* pipeline_cache, uint32_t scale, uint32_t scene_scale = 0);
   // Stops the workers and writes the cache. Call before ShaderManager / PipelineCache
   // shut down.
   void Stop();
@@ -91,6 +91,9 @@ class ShaderStorage {
     uint8_t scale = 0;  // resolution scale of the VS translation (0 = unknown)
   };
 
+  bool IsActiveScale(uint8_t s) const noexcept {
+    return s == 1u || s == scale_ || s == scene_scale_;
+  }
   bool LoadRecordsLocked(const std::filesystem::path& path);
   std::vector<uint8_t> SerializeRecordsLocked() const;
   std::vector<uint8_t> LoadVkPipelineCacheFile(const std::filesystem::path& path) const;
@@ -105,6 +108,7 @@ class ShaderStorage {
   const rex::ui::vulkan::VulkanDevice* device_ = nullptr;
   PipelineCache* pipeline_cache_ = nullptr;
   uint32_t scale_ = 1;
+  uint32_t scene_scale_ = 1;
   VkPhysicalDeviceProperties device_props_{};
 
   std::unordered_map<ShaderRecordKey, ShaderRecord, ShaderRecordKeyHash> shaders_;

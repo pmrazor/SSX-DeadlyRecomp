@@ -36,6 +36,7 @@
 #include "native_renderer/shader_manager.h"
 #include "native_renderer/state_decoder.h"
 #include "native_renderer/texture_manager.h"
+#include "native_renderer/upscaler.h"
 
 REXCVAR_DECLARE(int32_t, ssx_native_draw_log_frames);
 REXCVAR_DECLARE(int32_t, ssx_native_draw_log_start_seconds);
@@ -50,6 +51,7 @@ REXCVAR_DECLARE(bool, ssx_native_debug_null_ps);
 REXCVAR_DECLARE(int32_t, ssx_native_anisotropic_override);
 REXCVAR_DECLARE(int32_t, ssx_resolution_scale);
 REXCVAR_DECLARE(std::string, ssx_resolution);
+REXCVAR_DECLARE(int32_t, ssx_native_scene_scale);
 
 namespace ssx::native {
 
@@ -179,6 +181,7 @@ class NativeRenderer {
     uint32_t up_stride = 0;
   };
   enum class DrawResult { kDone, kSkipped, kOutOfSpace, kFailed };
+  enum class FramePhase : uint8_t { kPreScene = 0, kScene = 1, kPost = 2 };
 
   // Constant-buffer upload with de-duplication against the previous draw.
   struct ConstantUploadCache {
@@ -343,6 +346,15 @@ class NativeRenderer {
   DrawResult TryDrawLocked(const DrawRequest& req, uint32_t dev);
   bool GetBoundRenderTargetsLocked(uint8_t* base, uint32_t dev, bool need_color, bool need_depth,
                                    RenderTarget*& color_out, RenderTarget*& depth_out);
+  uint32_t ActiveScreenScaleLocked() const noexcept;
+  void MaybeEnterScenePhaseForClearOrResolveLocked(uint8_t* base, uint32_t dev, bool check_depth,
+                                                   bool check_color);
+  void UpdatePhaseForDrawLocked(uint8_t* base, uint32_t dev, const StateDecoder& sd,
+                                const rex::graphics::SpirvShader* ps_shader, bool need_color,
+                                bool need_depth,
+                                const rex::graphics::reg::RB_DEPTHCONTROL& normalized_depth,
+                                VkCommandBuffer cmd);
+  bool RunEndOfSceneUpscaleLocked(VkCommandBuffer cmd);
   bool PresentLocked(rex::ui::vulkan::VulkanPresenter::VulkanGuestOutputRefreshContext& context,
                      uint32_t width, uint32_t height, const TextureHandle* frontbuffer);
   bool ShouldLogDrawsLocked() const;
@@ -364,8 +376,19 @@ class NativeRenderer {
   bool draws_supported_ = false;
   int32_t aniso_override_ = 3;
   uint32_t render_scale_ = 1;
+  uint32_t scene_scale_ = 1;
+  bool scene_split_active_ = false;
   uint32_t present_override_w_ = 0;
   uint32_t present_override_h_ = 0;
+  std::unique_ptr<Upscaler> upscaler_;
+  FramePhase frame_phase_ = FramePhase::kPreScene;
+  bool seen_hdr_in_frame_ = false;
+  bool has_pending_scene_color_ = false;
+  TextureKey pending_scene_color_key_{};
+  uint32_t pending_scene_color_base_ = 0;
+  bool has_scene_depth_ = false;
+  TextureKey last_scene_depth_key_{};
+  RenderTarget* last_scene_depth_rt_ = nullptr;
 
   std::array<SubmissionSlot, kSubmissionSlotCount> slots_{};
   uint32_t current_slot_ = 0;
@@ -476,6 +499,8 @@ class NativeRenderer {
     uint64_t clears = 0;
     uint64_t resolves = 0;
     uint64_t resolves_failed = 0;
+    uint64_t upscales = 0;
+    uint64_t upscale_failures = 0;
     uint64_t submissions = 0;
     uint64_t presents_frontbuffer = 0;
     uint64_t presents_fallback = 0;

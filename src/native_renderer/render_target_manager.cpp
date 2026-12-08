@@ -114,19 +114,24 @@ uint32_t NormalizeColorTransferFormat(uint32_t raw_fmt) noexcept {
 std::string FormatSurfaceDesc(const RenderTargetKey& k, const EdramSurfaceLayout& layout) {
   const uint32_t msaa_x = 1u << std::min(k.msaa, 2u);
   const uint32_t end_tile = layout.base_tiles + layout.tile_count;
-  char buf[192];
+  char scale_tag[16] = "";
+  if (k.scale > 0u) {
+    std::snprintf(scale_tag, sizeof(scale_tag), " [%ux]", k.scale);
+  }
+  char buf[208];
   if (layout.clipped_to_edram) {
     std::snprintf(buf, sizeof(buf),
-                  "%s base=%u [%u..%u) (%ut of %ut, clipped to EDRAM) pitch=%upx(%ut) %ux%u "
+                  "%s%s base=%u [%u..%u) (%ut of %ut, clipped to EDRAM) pitch=%upx(%ut) %ux%u "
                   "%uxMSAA %s",
-                  k.is_depth ? "DS" : "RT", layout.base_tiles, layout.base_tiles, end_tile,
-                  layout.tile_count, layout.declared_tile_count, k.pitch, layout.pitch_tiles, k.width,
-                  k.height, msaa_x, FormatNameForKey(k));
+                  k.is_depth ? "DS" : "RT", scale_tag, layout.base_tiles, layout.base_tiles,
+                  end_tile, layout.tile_count, layout.declared_tile_count, k.pitch,
+                  layout.pitch_tiles, k.width, k.height, msaa_x, FormatNameForKey(k));
   } else {
-    std::snprintf(buf, sizeof(buf), "%s base=%u [%u..%u) (%ut) pitch=%upx(%ut) %ux%u %uxMSAA %s",
-                  k.is_depth ? "DS" : "RT", layout.base_tiles, layout.base_tiles, end_tile,
-                  layout.tile_count, k.pitch, layout.pitch_tiles, k.width, k.height, msaa_x,
-                  FormatNameForKey(k));
+    std::snprintf(buf, sizeof(buf),
+                  "%s%s base=%u [%u..%u) (%ut) pitch=%upx(%ut) %ux%u %uxMSAA %s",
+                  k.is_depth ? "DS" : "RT", scale_tag, layout.base_tiles, layout.base_tiles,
+                  end_tile, layout.tile_count, k.pitch, layout.pitch_tiles, k.width, k.height,
+                  msaa_x, FormatNameForKey(k));
   }
   return std::string(buf);
 }
@@ -567,7 +572,14 @@ VkPipeline RenderTargetManager::GetTransferPipeline(const TransferPipelineKey& k
 }
 
 RtScale RenderTargetManager::GetRenderTargetScale(const RenderTargetKey& key) const noexcept {
-  if (resolution_scale_ <= 1u || !IsScreenProportionalSize(key.width, key.height)) {
+  if (!IsScreenProportionalSize(key.width, key.height)) {
+    return {1u, 1u};
+  }
+  if (key.scale > 0u) {
+    const uint32_t s = std::clamp(key.scale, 1u, 3u);
+    return {s, s};
+  }
+  if (resolution_scale_ <= 1u) {
     return {1u, 1u};
   }
   return {resolution_scale_, resolution_scale_};
@@ -1592,6 +1604,7 @@ void RenderTargetManager::PrepareForResolve(RenderTarget& src_rt, int32_t gx1, i
       }
     }
     if (uniform_alias && candidate != nullptr &&
+        candidate->scale_x == src_rt.scale_x && candidate->scale_y == src_rt.scale_y &&
         ClassifyAlias(candidate->key, candidate->edram_layout, src_rt.key, src_rt.edram_layout) ==
             AliasCategory::kColor1xToMsaa &&
         candidate->format == src_rt.format &&

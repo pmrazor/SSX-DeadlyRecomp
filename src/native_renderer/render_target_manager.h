@@ -90,6 +90,7 @@ struct RenderTargetKey {
   uint32_t is_depth = 0;
   uint32_t width = 0;
   uint32_t height = 0;
+  uint32_t scale = 0;  // 0 = auto from resolution_scale_, 1..3 = explicit integer scale
 
   bool operator==(const RenderTargetKey& o) const {
     return std::memcmp(this, &o, sizeof(*this)) == 0;
