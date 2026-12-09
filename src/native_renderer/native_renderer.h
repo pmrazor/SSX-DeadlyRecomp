@@ -41,6 +41,7 @@
 REXCVAR_DECLARE(int32_t, ssx_native_draw_log_frames);
 REXCVAR_DECLARE(int32_t, ssx_native_draw_log_start_seconds);
 REXCVAR_DECLARE(int32_t, ssx_native_draw_log_stride);
+REXCVAR_DECLARE(int32_t, ssx_native_object_mv_diag);
 REXCVAR_DECLARE(bool, ssx_native_predication_diag);
 REXCVAR_DECLARE(std::string, ssx_native_resolve_dump);
 REXCVAR_DECLARE(bool, ssx_native_draws);
@@ -362,6 +363,12 @@ class NativeRenderer {
   bool PresentLocked(rex::ui::vulkan::VulkanPresenter::VulkanGuestOutputRefreshContext& context,
                      uint32_t width, uint32_t height, const TextureHandle* frontbuffer);
   bool ShouldLogDrawsLocked() const;
+  bool ShouldLogObjectMvDiagLocked() const noexcept {
+    return object_mv_diag_frames_ > 0 && log_start_frame_ != UINT64_MAX &&
+           frame_index_ >= log_start_frame_ &&
+           frame_index_ < log_start_frame_ + uint64_t(object_mv_diag_frames_);
+  }
+  void OnEnterScenePhaseLocked() noexcept;
   // Logs and resets the --ssx_native_perf_stats window once a second (called from Swap).
   void PerfReportLocked();
 
@@ -586,6 +593,19 @@ class NativeRenderer {
   uint64_t log_start_frame_ = UINT64_MAX;
   std::chrono::steady_clock::time_point log_clock_start_{};
   bool log_clock_started_ = false;
+  int32_t object_mv_diag_frames_ = 0;
+  uint64_t diag_scene_start_submissions_ = 0;
+  uint32_t diag_scene_start_slot_ = 0;
+  uint32_t diag_scene_3d_draws_ = 0;
+  uint32_t diag_scene_all_draws_ = 0;
+  uint64_t diag_scene_depth_last_write_draw_ = 0;
+  uint64_t diag_scene_depth_last_write_seq_ = 0;
+  uint64_t diag_scene_depth_last_3d_draw_ = 0;
+  uint64_t diag_scene_depth_resolve_draw_ = 0;
+  uint64_t diag_scene_depth_resolve_seq_ = 0;
+  std::vector<const RenderTarget*> diag_scene_depth_rts_;
+  std::vector<std::string> diag_depth_post_events_;
+  std::unordered_set<uint64_t> diag_logged_vs_hashes_;
   uint32_t resolve_dump_seq_ = 0;
   std::unordered_set<uint64_t> warned_keys_;
 

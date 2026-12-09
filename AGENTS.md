@@ -96,6 +96,7 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
   `--render_target_path_d3d12=rov`, `--gpu_backend=vulkan|d3d12`, `--ssx_show_fps`,
   `--ssx_d3d_trace`, `--ssx_native_draws`, `--ssx_native_draw_log_frames`,
   `--ssx_native_draw_log_start_seconds`, `--ssx_native_draw_log_stride`,
+  `--ssx_native_object_mv_diag=N` (init-only, default `0`),
   `--ssx_native_predication_diag`,
   `--ssx_native_edram_transfers`, `--ssx_native_edram_transfer_opt=MASK` (default `-1` = 31,
   init-only, `0` = previous behaviour; see "Native renderer performance"),

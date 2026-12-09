@@ -746,6 +746,23 @@ uint32_t NativeRenderer::ActiveScreenScaleLocked() const noexcept {
                                                                      : render_scale_;
 }
 
+void NativeRenderer::OnEnterScenePhaseLocked() noexcept {
+  frame_phase_ = FramePhase::kScene;
+  if (object_mv_diag_frames_ > 0) {
+    diag_scene_start_submissions_ = stats_.submissions;
+    diag_scene_start_slot_ = current_slot_;
+    diag_scene_3d_draws_ = 0;
+    diag_scene_all_draws_ = 0;
+    diag_scene_depth_last_write_draw_ = 0;
+    diag_scene_depth_last_write_seq_ = 0;
+    diag_scene_depth_last_3d_draw_ = 0;
+    diag_scene_depth_resolve_draw_ = 0;
+    diag_scene_depth_resolve_seq_ = 0;
+    diag_scene_depth_rts_.clear();
+    diag_depth_post_events_.clear();
+  }
+}
+
 void NativeRenderer::MaybeEnterScenePhaseForClearOrResolveLocked(uint8_t* base, uint32_t dev,
                                                                  bool check_depth,
                                                                  bool check_color) {
@@ -762,7 +779,7 @@ void NativeRenderer::MaybeEnterScenePhaseForClearOrResolveLocked(uint8_t* base, 
     if (IsPlausibleGuestAddr(ds)) {
       const SurfaceSize sz = ReadClampedSurfaceSize(base, pitch, ds);
       if (IsScreenProportionalSize(sz.width, sz.height)) {
-        frame_phase_ = FramePhase::kScene;
+        OnEnterScenePhaseLocked();
         return;
       }
     }
@@ -775,7 +792,7 @@ void NativeRenderer::MaybeEnterScenePhaseForClearOrResolveLocked(uint8_t* base, 
         const bool is_hdr = IsHdrColorFormat(regs.Get<reg::RB_COLOR_INFO>().color_format);
         const bool is_sub_output = (sz.width < 1280u || sz.height < 720u);
         if (is_hdr || is_sub_output) {
-          frame_phase_ = FramePhase::kScene;
+          OnEnterScenePhaseLocked();
           if (is_hdr) {
             seen_hdr_in_frame_ = true;
           }
@@ -815,7 +832,7 @@ void NativeRenderer::UpdatePhaseForDrawLocked(
     const bool is_depth_3d = need_depth && normalized_depth.z_enable != 0;
     const bool is_sub_output = (sz.width < 1280u || sz.height < 720u);
     if (color_is_hdr || is_depth_3d || is_sub_output) {
-      frame_phase_ = FramePhase::kScene;
+      OnEnterScenePhaseLocked();
       if (color_is_hdr) {
         seen_hdr_in_frame_ = true;
       }
@@ -856,6 +873,7 @@ bool NativeRenderer::RunEndOfSceneUpscaleLocked(VkCommandBuffer cmd) {
     ++stats_.upscale_failures;
     return false;
   }
+  const char* diag_depth_src = (inputs.depth_in != VK_NULL_HANDLE) ? "resolved_tex" : "none";
   if (inputs.depth_in == VK_NULL_HANDLE && last_scene_depth_rt_ &&
       last_scene_depth_rt_->samples == VK_SAMPLE_COUNT_1_BIT &&
       last_scene_depth_rt_->depth_only_view != VK_NULL_HANDLE &&
@@ -866,13 +884,69 @@ bool NativeRenderer::RunEndOfSceneUpscaleLocked(VkCommandBuffer cmd) {
     inputs.depth_in_view = last_scene_depth_rt_->depth_only_view;
     inputs.depth_in_format = last_scene_depth_rt_->format;
     inputs.depth_in_layout = last_scene_depth_rt_->layout;
+    diag_depth_src = "depth_rt";
   }
 
   const bool gpu_timing = GpuTiming().enabled();
   const auto& dfn = vulkan_device_->functions();
 
+  auto log_objmv_frame = [&](const char* vp_src, const double (*cur_vp)[4], bool has_cur_vp,
+                             bool reset) {
+    if (!ShouldLogObjectMvDiagLocked()) {
+      return;
+    }
+    std::string cam_vp_str = "none";
+    if (has_cur_vp && cur_vp) {
+      cam_vp_str.clear();
+      for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+          if (r || c) cam_vp_str += ',';
+          cam_vp_str += fmt::format("{:.9g}", cur_vp[r][c]);
+        }
+      }
+    }
+    std::string depth_rt_str = "none";
+    uint32_t needs_sync = 0;
+    uint64_t wseq_upscale = 0;
+    if (last_scene_depth_rt_) {
+      const RenderTarget* drt = last_scene_depth_rt_;
+      depth_rt_str = fmt::format(
+          "0x{:X}:{}:{}:{}x{}@{}x{}:{}x{}:vkfmt={}:samples={}:layout={}:clipped={}",
+          drt->key.edram_base, drt->key.format, drt->key.msaa, drt->guest_width,
+          drt->guest_height, drt->scale_x, drt->scale_y, drt->width, drt->height,
+          uint32_t(drt->format), uint32_t(drt->samples), uint32_t(drt->layout),
+          drt->edram_layout.clipped_to_edram ? 1u : 0u);
+      wseq_upscale = drt->write_seq;
+      needs_sync = render_target_manager_->NeedsSync(*drt) ? 1u : 0u;
+    }
+    std::string post_ev_str;
+    for (const std::string& ev : diag_depth_post_events_) {
+      if (!post_ev_str.empty()) post_ev_str += ',';
+      post_ev_str += ev;
+    }
+    REXLOG_INFO(
+        "objmv_frame f={} scene3d={} scene_all={} frame_draws={} sub_start={} sub_upscale={} "
+        "sub_delta={} slot_start={} slot_upscale={} oos={} vp_src={} reset={} "
+        "jit={:.6f},{:.6f} in={}x{} out={}x{} cam_vp={} depth_src={} depth_fmt={} "
+        "depth_layout={} depth_rt={} depth_rt_count={} wseq_last3d={} wseq_resolve={} "
+        "wseq_upscale={} needs_sync={} last3d_draw={} last_write_draw={} resolve_draw={} "
+        "post_events=[{}]",
+        frame_index_, diag_scene_3d_draws_, diag_scene_all_draws_, frame_draws_,
+        diag_scene_start_submissions_, stats_.submissions,
+        stats_.submissions - diag_scene_start_submissions_, diag_scene_start_slot_, current_slot_,
+        perf_.oos_submits, vp_src, reset ? 1u : 0u, frame_jitter_x_, frame_jitter_y_,
+        inputs.input_extent.width, inputs.input_extent.height, inputs.output_extent.width,
+        inputs.output_extent.height, cam_vp_str, diag_depth_src,
+        uint32_t(inputs.depth_in_format), uint32_t(inputs.depth_in_layout), depth_rt_str,
+        diag_scene_depth_rts_.size(), diag_scene_depth_last_write_seq_,
+        diag_scene_depth_resolve_seq_, wseq_upscale, needs_sync, diag_scene_depth_last_3d_draw_,
+        diag_scene_depth_last_write_draw_, diag_scene_depth_resolve_draw_, post_ev_str);
+  };
+
   if (upscaler_->WantsTemporalInputs()) {
     bool has_cur_vp = has_frame_scene_vp_ || has_frame_scene_vp_fallback_;
+    const char* vp_src =
+        has_frame_scene_vp_ ? "c192" : (has_frame_scene_vp_fallback_ ? "c164x160" : "none");
     const double (*cur_vp)[4] = has_frame_scene_vp_ ? frame_scene_vp_ : frame_scene_vp_fallback_;
     double cur_inv_vp[4][4]{};
     if (has_cur_vp && !Invert4x4(cur_vp, cur_inv_vp)) {
@@ -900,6 +974,7 @@ bool NativeRenderer::RunEndOfSceneUpscaleLocked(VkCommandBuffer cmd) {
         ++stats_.upscale_resets_cut;
       }
     }
+    log_objmv_frame(has_cur_vp ? vp_src : "none", cur_vp, has_cur_vp, reset);
 
     if (inputs.depth_in_view != VK_NULL_HANDLE && mv_pipeline_ != VK_NULL_HANDLE &&
         EnsureCameraMvImageLocked(inputs.input_extent)) {
@@ -1035,6 +1110,8 @@ bool NativeRenderer::RunEndOfSceneUpscaleLocked(VkCommandBuffer cmd) {
     } else {
       has_prev_scene_vp_ = false;
     }
+  } else {
+    log_objmv_frame("none", nullptr, false, true);
   }
 
   if (gpu_timing) {
@@ -1178,6 +1255,7 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
   const auto& dfn = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
   const bool log_draw = ShouldLogDrawsLocked();
+  const bool log_obj_mv = ShouldLogObjectMvDiagLocked();
   PerfLap lap(perf_on_, perf_);
 
   if (!IsPrimitiveSupported(req.prim)) {
@@ -1291,6 +1369,9 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
   VkCommandBuffer cmd = slot.cmd;
 
   UpdatePhaseForDrawLocked(base, dev, sd, ps.shader, need_color, need_depth, normalized_depth, cmd);
+  if (log_obj_mv && frame_phase_ == FramePhase::kScene) {
+    ++diag_scene_all_draws_;
+  }
 
   RenderTarget* color_rt = nullptr;
   RenderTarget* depth_rt = nullptr;
@@ -1634,6 +1715,27 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
       have_vertex_range = true;
     }
   }
+  struct DiagVbInfo {
+    uint8_t fc = 0;
+    uint32_t guest_phys = 0;
+    uint32_t stride_bytes = 0;
+    uint32_t size_bytes = 0;
+    bool is_static = false;
+    uint64_t vhash = 0;
+  };
+  std::array<DiagVbInfo, 16> diag_vbs{};
+  uint32_t diag_vb_count = 0;
+  auto fnv1a_64 = [](const uint8_t* ptr, uint32_t len) noexcept -> uint64_t {
+    uint64_t h = 14695981039346656037ull;
+    if (!ptr || len == 0u) {
+      return h;
+    }
+    for (uint32_t i = 0; i < len; ++i) {
+      h ^= ptr[i];
+      h *= 1099511628211ull;
+    }
+    return h;
+  };
   for (const VFetchSpec& spec : dse->vfetch_specs) {
     const uint32_t vfetch_index = spec.fetch_constant;
     xenos::xe_gpu_vertex_fetch_t f = sd.GetVertexFetch(vfetch_index);
@@ -1646,6 +1748,17 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
           return DrawResult::kOutOfSpace;
         }
         std::memcpy(dst, rex::memory::GuestPtr<const uint8_t*>(base, req.up_data), up_bytes);
+      }
+      if (log_obj_mv && is_scene_3d_draw && diag_vb_count < diag_vbs.size()) {
+        const uint8_t* up_src = rex::memory::GuestPtr<const uint8_t*>(base, req.up_data);
+        diag_vbs[diag_vb_count++] = {
+            uint8_t(vfetch_index),
+            req.up_data,
+            req.up_stride,
+            up_bytes,
+            false,
+            fnv1a_64(up_src, std::min(up_bytes, 4096u)),
+        };
       }
       f.type = xenos::FetchConstantType::kVertex;
       f.address = uint32_t(up_offset >> 2);
@@ -1687,6 +1800,43 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
                                                   range_end, off)) {
           return DrawResult::kOutOfSpace;
         }
+        if (log_obj_mv && is_scene_3d_draw && diag_vb_count < diag_vbs.size()) {
+          uint32_t stride_bytes =
+              spec.max_stride_words > 0 ? uint32_t(spec.max_stride_words * 4) : 0u;
+          if (vs.shader) {
+            for (const auto& vb : vs.shader->vertex_bindings()) {
+              if (vb.fetch_constant == vfetch_index && vb.stride_words > 0) {
+                stride_bytes = vb.stride_words * 4u;
+                break;
+              }
+            }
+          }
+          const uint32_t start_off = in_range ? range_start : 0u;
+          const uint32_t avail =
+              in_range ? (range_end > range_start ? range_end - range_start : 0u) : bytes;
+          const uint32_t sample_len = std::min(avail, 4096u);
+          diag_vbs[diag_vb_count++] = {
+              uint8_t(vfetch_index),
+              phys,
+              stride_bytes,
+              bytes,
+              off < BufferManager::kVbStaticSize,
+              fnv1a_64(src + start_off, sample_len),
+          };
+        }
+      } else if (log_obj_mv && is_scene_3d_draw && diag_vb_count < diag_vbs.size()) {
+        uint32_t stride_bytes =
+            spec.max_stride_words > 0 ? uint32_t(spec.max_stride_words * 4) : 0u;
+        if (vs.shader) {
+          for (const auto& vb : vs.shader->vertex_bindings()) {
+            if (vb.fetch_constant == vfetch_index && vb.stride_words > 0) {
+              stride_bytes = vb.stride_words * 4u;
+              break;
+            }
+          }
+        }
+        diag_vbs[diag_vb_count++] = {uint8_t(vfetch_index), phys, stride_bytes, 0u, true,
+                                     14695981039346656037ull};
       }
       f.address = uint32_t(off >> 2);
     }
@@ -1999,6 +2149,229 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
       depth_rt->scale_y == scene_scale_) {
     last_scene_depth_rt_ = depth_rt;
   }
+  if (log_obj_mv && frame_phase_ == FramePhase::kScene) {
+    if (depth_rt && (depth_written || stencil_written)) {
+      if (std::find(diag_scene_depth_rts_.begin(), diag_scene_depth_rts_.end(), depth_rt) ==
+          diag_scene_depth_rts_.end()) {
+        diag_scene_depth_rts_.push_back(depth_rt);
+      }
+      if (is_scene_3d_draw && depth_rt == last_scene_depth_rt_) {
+        diag_scene_depth_last_write_draw_ = frame_draws_;
+        diag_scene_depth_last_write_seq_ = depth_rt->write_seq;
+        diag_depth_post_events_.clear();
+      } else if (!is_scene_3d_draw && depth_rt == last_scene_depth_rt_ &&
+                 diag_scene_depth_last_write_draw_ > 0) {
+        char buf[48];
+        std::snprintf(buf, sizeof(buf), "draw(%s%s)@d%llu", depth_written ? "D" : "",
+                      stencil_written ? "S" : "", static_cast<unsigned long long>(frame_draws_));
+        diag_depth_post_events_.emplace_back(buf);
+      }
+    }
+    if (is_scene_3d_draw) {
+      diag_scene_depth_last_3d_draw_ = frame_draws_;
+      ++diag_scene_3d_draws_;
+      if (diag_logged_vs_hashes_.insert(vs.ucode_hash).second) {
+        std::string reg_str;
+        int run_start = -1;
+        for (uint32_t r = 0; r <= 256u; ++r) {
+          const bool set =
+              (r < 256u) &&
+              ((dse->vs_float_plan.used_mask[r >> 6] & (1ull << (r & 63u))) != 0ull);
+          if (set && run_start < 0) {
+            run_start = int(r);
+          } else if (!set && run_start >= 0) {
+            if (!reg_str.empty()) reg_str += ',';
+            if (int(r) - 1 == run_start) {
+              reg_str += fmt::format("c{}", run_start);
+            } else {
+              reg_str += fmt::format("c{}..{}", run_start, int(r) - 1);
+            }
+            run_start = -1;
+          }
+        }
+        std::string vb_spec_str;
+        if (vs.shader) {
+          for (const auto& vb : vs.shader->vertex_bindings()) {
+            if (!vb_spec_str.empty()) vb_spec_str += ',';
+            vb_spec_str += fmt::format("{}:{}", vb.fetch_constant, vb.stride_words * 4u);
+          }
+        }
+        REXLOG_INFO("objmv_vs vs={:016X} dyn={} regs=[{}] vbs=[{}]", vs.ucode_hash,
+                    dse->vs_float_plan.dynamic_addressing ? 1u : 0u, reg_str, vb_spec_str);
+      }
+
+      const uint64_t vs_m0 = dse->vs_float_plan.used_mask[0];
+      const uint64_t vs_m1 = dse->vs_float_plan.used_mask[1];
+      const bool vs_uses_w244 = (vs_m3 & (0x7ull << 52)) == (0x7ull << 52);
+      const bool vs_uses_w180 = (vs_m2 & (0x7ull << 52)) == (0x7ull << 52);
+      const uint64_t c150_200 = (vs_m2 >> 22) | ((vs_m3 & 0x1FFull) << 42);
+      std::string cam_str;
+      if (vs_uses_wvp) cam_str += 'W';
+      if (vs_uses_proj) cam_str += 'P';
+      if (vs_uses_view) cam_str += 'V';
+      if (vs_uses_vp) cam_str += 'C';
+      if (vs_uses_w244) cam_str += 'O';
+      if (vs_uses_w180) cam_str += 'D';
+      if (cam_str.empty()) cam_str = "-";
+
+      auto fmt_float = [](float v) -> std::string {
+        return std::isfinite(v) ? fmt::format("{:.7g}", v) : std::string("nan");
+      };
+      auto fmt_mat4 = [&](const std::array<float, 4>* rows) -> std::string {
+        std::string s;
+        s.reserve(160);
+        for (int r = 0; r < 4; ++r) {
+          for (int c = 0; c < 4; ++c) {
+            if (r || c) s += ',';
+            s += fmt_float(rows[r][c]);
+          }
+        }
+        return s;
+      };
+      auto fmt_rt_tag = [](const RenderTarget* rt) -> std::string {
+        if (!rt) {
+          return "none";
+        }
+        return fmt::format("{:X}:{}:{}:{}x{}@{}", rt->key.edram_base, rt->key.format,
+                           rt->key.msaa, rt->guest_width, rt->guest_height, rt->scale_x);
+      };
+
+      const char draw_kind = (req.kind == DrawKind::kIndexed) ? 'I'
+                             : (req.kind == DrawKind::kAuto ? 'A' : 'U');
+      const uint32_t ib_fmt =
+          (req.kind == DrawKind::kIndexed) ? (index_32bit ? 32u : 16u) : 0u;
+      const char ib_store =
+          !host_indexed ? 'N' : (ib.buffer == buffer_manager_->current_buffer() ? 'T' : 'S');
+      std::string vbs_str;
+      for (uint32_t i = 0; i < diag_vb_count; ++i) {
+        const DiagVbInfo& v = diag_vbs[i];
+        if (i > 0) vbs_str += ',';
+        vbs_str += fmt::format("{}:{:08X}:{}:{}:{}:{:016X}", v.fc, v.guest_phys, v.stride_bytes,
+                               v.size_bytes, v.is_static ? 'S' : 'T', v.vhash);
+      }
+
+      std::string extras;
+      extras += fmt::format(" c156={}", fmt_mat4(&vs_float_consts_[156]));
+      if (vs_uses_w244) {
+        extras += fmt::format(" c244={}", fmt_mat4(&vs_float_consts_[244]));
+      }
+      if (vs_uses_w180) {
+        extras += fmt::format(" c180={}", fmt_mat4(&vs_float_consts_[180]));
+      }
+      if (vs_uses_proj) {
+        extras += fmt::format(" c160={}", fmt_mat4(&vs_float_consts_[160]));
+      }
+      if (vs_uses_view) {
+        extras += fmt::format(" c164={}", fmt_mat4(&vs_float_consts_[164]));
+      }
+      if (vs_uses_vp) {
+        bool same_as_frame_vp = false;
+        if (has_frame_scene_vp_) {
+          same_as_frame_vp = true;
+          for (int r = 0; r < 4 && same_as_frame_vp; ++r) {
+            for (int c = 0; c < 4; ++c) {
+              if (!(std::fabs(double(vs_float_consts_[192 + r][c]) - frame_scene_vp_[r][c]) <
+                    1e-5)) {
+                same_as_frame_vp = false;
+                break;
+              }
+            }
+          }
+        }
+        if (same_as_frame_vp) {
+          extras += " vp=same";
+        } else {
+          extras += fmt::format(" c192={}", fmt_mat4(&vs_float_consts_[192]));
+        }
+      }
+      if (vs_m0 & 1ull) {
+        extras += fmt::format(" c0={},{},{},{}", fmt_float(vs_float_consts_[0][0]),
+                              fmt_float(vs_float_consts_[0][1]),
+                              fmt_float(vs_float_consts_[0][2]),
+                              fmt_float(vs_float_consts_[0][3]));
+      }
+      if (dse->vs_float_plan.dynamic_addressing) {
+        const uint64_t bhash =
+            fnv1a_64(reinterpret_cast<const uint8_t*>(vs_float_consts_.data()), 150u * 16u);
+        extras += fmt::format(" bhash={:016X}", bhash);
+      } else {
+        auto has_reg4 = [&](uint32_t r) {
+          const uint32_t w = r >> 6;
+          const uint32_t b = r & 63u;
+          if (b <= 60u) {
+            return (dse->vs_float_plan.used_mask[w] & (0xFull << b)) == (0xFull << b);
+          }
+          for (uint32_t k = 0; k < 4u; ++k) {
+            const uint32_t rk = r + k;
+            if (!(dse->vs_float_plan.used_mask[rk >> 6] & (1ull << (rk & 63u)))) {
+              return false;
+            }
+          }
+          return true;
+        };
+        auto is_affine_4x4 = [&](uint32_t r) {
+          const auto* m = &vs_float_consts_[r];
+          for (uint32_t i = 0; i < 4u; ++i) {
+            for (uint32_t j = 0; j < 4u; ++j) {
+              if (!std::isfinite(m[i][j])) {
+                return false;
+              }
+            }
+          }
+          const bool col3_affine = std::fabs(m[0][3]) < 1e-3f && std::fabs(m[1][3]) < 1e-3f &&
+                                   std::fabs(m[2][3]) < 1e-3f && std::fabs(m[3][3] - 1.0f) < 1e-3f;
+          const bool row3_affine = std::fabs(m[3][0]) < 1e-3f && std::fabs(m[3][1]) < 1e-3f &&
+                                   std::fabs(m[3][2]) < 1e-3f && std::fabs(m[3][3] - 1.0f) < 1e-3f;
+          return col3_affine || row3_affine;
+        };
+        uint32_t extra_mats = 0;
+        for (uint32_t r = 0; r <= 252u && extra_mats < 2u; ++r) {
+          if ((r >= 156u && r <= 159u) || (r >= 160u && r <= 167u) ||
+              (r >= 180u && r <= 183u) || (r >= 192u && r <= 195u) ||
+              (r >= 244u && r <= 247u)) {
+            continue;
+          }
+          if (has_reg4(r) && is_affine_4x4(r)) {
+            extras += fmt::format(" cm{}={}", r, fmt_mat4(&vs_float_consts_[r]));
+            ++extra_mats;
+            r += 3u;
+          }
+        }
+      }
+
+      REXLOG_INFO(
+          "objmv_draw f={} d={} sd={} sub={} vs={:016X} ps={:016X} dyn={} cam={} "
+          "c150_200={:013X} cmask={:016X},{:016X},{:016X},{:016X} prim={} kind={} "
+          "ib={:08X}/{}/{}/{}/{}/{} rt={} ds={} z={}{}{} bl={} vbs=[{}]{}",
+          frame_index_, frame_draws_, diag_scene_3d_draws_, open_submission_, vs.ucode_hash,
+          ps.ucode_hash, dse->vs_float_plan.dynamic_addressing ? 1u : 0u, cam_str, c150_200, vs_m0,
+          vs_m1, vs_m2, vs_m3, uint32_t(req.prim), draw_kind, ib_addr, ib_fmt, req.count,
+          req.start, vertex_base_index, ib_store, fmt_rt_tag(color_rt), fmt_rt_tag(depth_rt),
+          normalized_depth.z_enable ? 1u : 0u, normalized_depth.z_write_enable ? 1u : 0u,
+          uint32_t(normalized_depth.zfunc), blend_enable ? 1u : 0u, vbs_str, extras);
+    } else if (clip_enabled && IsScreenProportionalSize(ref_rt->guest_width, ref_rt->guest_height) &&
+               !vs_uses_camera &&
+               (depth_written || (depth_rt && normalized_depth.z_enable))) {
+      const uint64_t vs_m0 = dse->vs_float_plan.used_mask[0];
+      const uint64_t vs_m1 = dse->vs_float_plan.used_mask[1];
+      const uint64_t c150_200 = (vs_m2 >> 22) | ((vs_m3 & 0x1FFull) << 42);
+      auto fmt_rt_tag = [](const RenderTarget* rt) -> std::string {
+        if (!rt) {
+          return "none";
+        }
+        return fmt::format("{:X}:{}:{}:{}x{}@{}", rt->key.edram_base, rt->key.format,
+                           rt->key.msaa, rt->guest_width, rt->guest_height, rt->scale_x);
+      };
+      REXLOG_INFO(
+          "objmv_noncam f={} d={} vs={:016X} ps={:016X} dyn={} c150_200={:013X} "
+          "cmask={:016X},{:016X},{:016X},{:016X} rt={} ds={} z={}{}{} bl={}",
+          frame_index_, frame_draws_, vs.ucode_hash, ps.ucode_hash,
+          dse->vs_float_plan.dynamic_addressing ? 1u : 0u, c150_200, vs_m0, vs_m1, vs_m2, vs_m3,
+          fmt_rt_tag(color_rt), fmt_rt_tag(depth_rt), normalized_depth.z_enable ? 1u : 0u,
+          normalized_depth.z_write_enable ? 1u : 0u, uint32_t(normalized_depth.zfunc),
+          blend_enable ? 1u : 0u);
+    }
+  }
   lap.Mark(PerfStage::kBeginRendering);
   RecordedDrawState& rec = recorded_;
   if (!rec.valid) {
@@ -2265,6 +2638,14 @@ void NativeRenderer::ClearTargetsLocked(RenderTarget* color_rt, RenderTarget* de
   if (clear_depth || clear_stencil) {
     render_target_manager_->PrepareForClear(*depth_rt, x1, y1, x2, y2, clear_depth, clear_stencil,
                                             stencil_nonzero, cmd, pool);
+    if (ShouldLogObjectMvDiagLocked() && frame_phase_ == FramePhase::kScene &&
+        depth_rt == last_scene_depth_rt_ && diag_scene_depth_last_write_draw_ > 0) {
+      char buf[64];
+      std::snprintf(buf, sizeof(buf), "clear(%s%s:%dx%d@%d,%d)@d%llu", clear_depth ? "D" : "",
+                    clear_stencil ? "S" : "", x2 - x1, y2 - y1, x1, y1,
+                    static_cast<unsigned long long>(frame_draws_));
+      diag_depth_post_events_.emplace_back(buf);
+    }
   }
   RenderTarget* active_c = clear_color ? color_rt : nullptr;
   RenderTarget* active_d = (clear_depth || clear_stencil) ? depth_rt : nullptr;
@@ -2514,8 +2895,18 @@ void NativeRenderer::Resolve(uint8_t* base, uint32_t dev, uint32_t flags, uint32
             sync_y2 = std::min(gy2, gy1 + int32_t(mip_h - uint32_t(dy)));
           }
         }
+        const uint64_t xfer_before =
+            ShouldLogObjectMvDiagLocked() ? render_target_manager_->alias_transfers() : 0;
         render_target_manager_->PrepareForResolve(*src, gx1, gy1, sync_x2, sync_y2, cmd,
                                                   slots_[current_slot_].transient_pool, alias_1x);
+        if (ShouldLogObjectMvDiagLocked() && frame_phase_ == FramePhase::kScene &&
+            src == last_scene_depth_rt_ && diag_scene_depth_last_write_draw_ > 0 &&
+            render_target_manager_->alias_transfers() > xfer_before) {
+          char buf[48];
+          std::snprintf(buf, sizeof(buf), "xfer_resolve@d%llu",
+                        static_cast<unsigned long long>(frame_draws_));
+          diag_depth_post_events_.emplace_back(buf);
+        }
         if (alias_1x != nullptr) {
           copy_src = alias_1x;
         }
@@ -2597,6 +2988,14 @@ void NativeRenderer::Resolve(uint8_t* base, uint32_t dev, uint32_t flags, uint32
             has_scene_depth_ = true;
           }
           last_scene_depth_rt_ = src;
+          if (ShouldLogObjectMvDiagLocked()) {
+            diag_scene_depth_resolve_draw_ = frame_draws_;
+            diag_scene_depth_resolve_seq_ = src->write_seq;
+            char buf[48];
+            std::snprintf(buf, sizeof(buf), "resolve@d%llu",
+                          static_cast<unsigned long long>(frame_draws_));
+            diag_depth_post_events_.emplace_back(buf);
+          }
         } else if (scene_split_active_ && frame_phase_ == FramePhase::kScene &&
                    (flags & 0x300u) != 0u) {
           frame_phase_ = FramePhase::kPost;

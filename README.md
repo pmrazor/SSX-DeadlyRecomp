@@ -177,7 +177,10 @@ with its bound textures' fetch constants, clear, resolve, and the raw
 frames containing draws), `--ssx_native_draw_log_start_seconds=S` (starts that window
 at the first frame `S` seconds after the first guest swap instead of the first frame),
 `--ssx_native_draw_log_stride=K` (logs every `K`th frame of the window, so `N` logged
-frames span `N*K` frames), `--ssx_native_predication_diag` (with
+frames span `N*K` frames), `--ssx_native_object_mv_diag=N` (init-only, default `0`; for
+`N` consecutive frames starting at `--ssx_native_draw_log_start_seconds`, logs per-draw
+camera/world constants, IB/VB identity, RT/DS keys, camera VP, submission delta, and scene
+depth integrity for M5 P2 object motion-vector analysis), `--ssx_native_predication_diag` (with
 `--ssx_renderer=native`, logs `SetPredication` `r4` and its caller `LR` once per
 distinct pair; the shutdown summary always prints the per-`r4` and per-`LR` call
 counts),

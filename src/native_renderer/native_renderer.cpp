@@ -35,6 +35,13 @@ REXCVAR_DEFINE_INT32(ssx_native_draw_log_start_seconds, 0, "SSX",
 REXCVAR_DEFINE_INT32(ssx_native_draw_log_stride, 1, "SSX",
                      "Native renderer: log every Nth frame of the draw-log window (the window "
                      "covers ssx_native_draw_log_frames logged frames).");
+REXCVAR_DEFINE_INT32(
+    ssx_native_object_mv_diag, 0, "SSX",
+    "Native renderer diagnostic: for N consecutive frames starting at "
+    "--ssx_native_draw_log_start_seconds, log per-draw camera/world constants, "
+    "IB/VB identity, RT/DS keys, per-frame camera VP, submission count, and scene depth "
+    "integrity for M5 P2 object motion vector analysis (0 = off).")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(ssx_native_predication_diag, false, "SSX",
                     "Native renderer: log SetPredication r4 and caller LR once per distinct "
                     "(r4, LR) pair (R8), and always include per-value counts in the shutdown "
@@ -352,6 +359,7 @@ bool NativeRenderer::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devi
   frame_jitter_y_ = 0.0f;
   scene_mip_lod_bias_q8_ = 0u;
   scene_host_extent_ = {1280u, 720u};
+  object_mv_diag_frames_ = std::max(0, REXCVAR_GET(ssx_native_object_mv_diag));
   has_frame_scene_vp_ = false;
   has_frame_scene_vp_fallback_ = false;
   has_prev_scene_vp_ = false;
@@ -1337,8 +1345,18 @@ bool NativeRenderer::BeginRenderingCoreLocked(RenderTarget* color, bool color_wr
   VkCommandBuffer cmd = slots_[current_slot_].cmd;
   VkDescriptorPool pool = slots_[current_slot_].transient_pool;
   if (depth) {
+    const uint64_t xfer_before =
+        ShouldLogObjectMvDiagLocked() ? render_target_manager_->alias_transfers() : 0;
     render_target_manager_->PrepareForRender(*depth, depth_modified, stencil_written,
                                              AliasOp::kDrawRead, cmd, pool);
+    if (ShouldLogObjectMvDiagLocked() && frame_phase_ == FramePhase::kScene &&
+        depth == last_scene_depth_rt_ && diag_scene_depth_last_write_draw_ > 0 &&
+        render_target_manager_->alias_transfers() > xfer_before) {
+      char buf[48];
+      std::snprintf(buf, sizeof(buf), "xfer_render@d%llu",
+                    static_cast<unsigned long long>(frame_draws_));
+      diag_depth_post_events_.emplace_back(buf);
+    }
     render_target_manager_->TransitionToAttachment(*depth, cmd);
   }
   // kEdramOptScissorSync: when the color target needs a transfer and the first draw can only
@@ -2103,6 +2121,11 @@ void NativeRenderer::Swap(uint8_t* base, uint32_t dev, uint32_t frontbuffer) {
   if (texture_manager_) {
     texture_manager_->BeginFrame();
   }
+  if (ShouldLogObjectMvDiagLocked() && !ran_upscale_this_frame_ && frame_draws_ > 0) {
+    REXLOG_INFO("objmv_frame f={} no_upscale=1 scene3d={} scene_all={} frame_draws={} sub_delta={}",
+                frame_index_, diag_scene_3d_draws_, diag_scene_all_draws_, frame_draws_,
+                stats_.submissions - diag_scene_start_submissions_);
+  }
   if (frame_draws_) {
     ++frame_index_;
   }
@@ -2120,6 +2143,10 @@ void NativeRenderer::Swap(uint8_t* base, uint32_t dev, uint32_t frontbuffer) {
       if (REXCVAR_GET(ssx_native_draw_log_frames) > 0) {
         REXLOG_INFO("NativeRenderer: draw log window starts at frame {}", frame_index_);
       }
+    }
+    if (log_start_frame_ != UINT64_MAX && object_mv_diag_frames_ > 0) {
+      REXLOG_INFO("NativeRenderer: object_mv_diag window starts at frame {} (frames={})",
+                  log_start_frame_, object_mv_diag_frames_);
     }
   }
   {
@@ -2152,6 +2179,19 @@ void NativeRenderer::Swap(uint8_t* base, uint32_t dev, uint32_t frontbuffer) {
   }
   frame_draws_ = 0;
   frame_phase_ = FramePhase::kPreScene;
+  if (object_mv_diag_frames_ > 0) {
+    diag_scene_start_submissions_ = stats_.submissions;
+    diag_scene_start_slot_ = current_slot_;
+    diag_scene_3d_draws_ = 0;
+    diag_scene_all_draws_ = 0;
+    diag_scene_depth_last_write_draw_ = 0;
+    diag_scene_depth_last_write_seq_ = 0;
+    diag_scene_depth_last_3d_draw_ = 0;
+    diag_scene_depth_resolve_draw_ = 0;
+    diag_scene_depth_resolve_seq_ = 0;
+    diag_scene_depth_rts_.clear();
+    diag_depth_post_events_.clear();
+  }
   seen_hdr_in_frame_ = false;
   has_pending_scene_color_ = false;
   pending_scene_color_base_ = 0;
