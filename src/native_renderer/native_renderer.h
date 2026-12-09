@@ -42,6 +42,8 @@ REXCVAR_DECLARE(int32_t, ssx_native_draw_log_frames);
 REXCVAR_DECLARE(int32_t, ssx_native_draw_log_start_seconds);
 REXCVAR_DECLARE(int32_t, ssx_native_draw_log_stride);
 REXCVAR_DECLARE(int32_t, ssx_native_object_mv_diag);
+REXCVAR_DECLARE(bool, ssx_native_object_mv);
+REXCVAR_DECLARE(int32_t, ssx_native_mv_debug);
 REXCVAR_DECLARE(bool, ssx_native_predication_diag);
 REXCVAR_DECLARE(std::string, ssx_native_resolve_dump);
 REXCVAR_DECLARE(bool, ssx_native_draws);
@@ -257,6 +259,10 @@ class NativeRenderer {
     std::vector<VFetchSpec> vfetch_specs;
     FloatPackPlan vs_float_plan;
     FloatPackPlan ps_float_plan;
+    bool skinned_mv_pos_valid = false;
+    uint8_t skinned_mv_pos_fc = 0;
+    uint32_t skinned_mv_pos_stride_words = 0;
+    uint32_t skinned_mv_pos_offset_words = 0;
   };
 
   struct FloatBankUploadCache {
@@ -289,6 +295,8 @@ class NativeRenderer {
   bool CreateCameraMvResourcesLocked();
   void DestroyCameraMvImageLocked();
   bool EnsureCameraMvImageLocked(VkExtent2D extent);
+  void DestroyMvDebugMaskImageLocked();
+  bool EnsureMvDebugMaskImageLocked(VkExtent2D extent);
   void UpdateFrameJitterLocked();
   bool BeginCommandsLocked();
   bool SubmitLocked();
@@ -360,6 +368,12 @@ class NativeRenderer {
                                 const rex::graphics::reg::RB_DEPTHCONTROL& normalized_depth,
                                 VkCommandBuffer cmd);
   bool RunEndOfSceneUpscaleLocked(VkCommandBuffer cmd);
+  bool RunObjectMotionVectorPassLocked(VkCommandBuffer cmd, struct UpscaleInputs& inputs,
+                                       const double cur_vp[4][4], const double cur_inv_vp[4][4],
+                                       const double prev_vp[4][4], const double reproj_cam[4][4],
+                                       bool& wrote_debug_mask_out);
+  void RunMvDebugOverlayLocked(VkCommandBuffer cmd, const struct UpscaleInputs& inputs,
+                               bool has_debug_mask);
   bool PresentLocked(rex::ui::vulkan::VulkanPresenter::VulkanGuestOutputRefreshContext& context,
                      uint32_t width, uint32_t height, const TextureHandle* frontbuffer);
   bool ShouldLogDrawsLocked() const;
@@ -431,6 +445,125 @@ class NativeRenderer {
   VkImageView mv_view_ = VK_NULL_HANDLE;
   VkExtent2D mv_extent_{0, 0};
   VkImageLayout mv_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+
+  // M5 P2 per-object motion vectors & debug visualization.
+  static constexpr uint32_t kMaxObjectMvDrawsPerFrame = 128u;
+  enum class ObjectMvKind : uint8_t { kSkinned = 0, kDiffProj = 1, kRigid = 2 };
+  struct ObjectMvBucketKey {
+    uint64_t vs_hash = 0;
+    uint32_t ib_phys = 0;
+    uint32_t ib_count = 0;
+    uint32_t ib_start = 0;
+    int32_t base_vertex = 0;
+
+    bool operator==(const ObjectMvBucketKey& o) const noexcept {
+      return vs_hash == o.vs_hash && ib_phys == o.ib_phys && ib_count == o.ib_count &&
+             ib_start == o.ib_start && base_vertex == o.base_vertex;
+    }
+    struct Hasher {
+      size_t operator()(const ObjectMvBucketKey& k) const noexcept {
+        uint64_t h = k.vs_hash ^ (uint64_t(k.ib_phys) * 0x9E3779B97F4A7C15ull) ^
+                     (uint64_t(k.ib_count) * 0xBF58476D1CE4E5B9ull) ^
+                     ((uint64_t(k.ib_start) << 32) | uint32_t(k.base_vertex));
+        h ^= h >> 33;
+        h *= 0xFF51AFD7ED558CCDull;
+        h ^= h >> 33;
+        return size_t(h);
+      }
+    };
+  };
+  struct ObjectMvHistoryEntry {
+    ObjectMvKind kind = ObjectMvKind::kRigid;
+    double wvp[4][4]{};
+    double world[4][4]{};
+    bool has_world = false;
+    uint32_t guest_vb_phys = 0;
+    uint32_t alt_guest_vb_phys = 0;
+    uint32_t vb_word_off = 0;
+    uint64_t vb_submission = 0;
+    bool vb_is_transient = false;
+    bool matched_this_frame = false;
+  };
+  struct PendingObjectMvDraw {
+    ObjectMvKind kind = ObjectMvKind::kRigid;
+    ObjectMvBucketKey bucket_key{};
+    const RenderTarget* depth_rt = nullptr;
+    bool host_indexed = false;
+    VkBuffer ib_buffer = VK_NULL_HANDLE;
+    VkIndexType index_type = VK_INDEX_TYPE_UINT32;
+    uint32_t first_index = 0;
+    uint32_t host_index_count = 0;
+    bool primitive_restart = false;
+    rex::graphics::xenos::PrimitiveType host_prim =
+        rex::graphics::xenos::PrimitiveType::kTriangleList;
+    uint32_t cull_mode = 0;
+    bool front_face_cw = false;
+    uint32_t polygon_mode = 0;
+    bool depth_clamp = false;
+    VkViewport viewport{};
+    VkRect2D scissor{};
+    float depth_bias_constant = 0.0f;
+    float depth_bias_slope = 0.0f;
+    uint32_t depth_compare = 0;
+    bool stencil_wrote_ref = false;
+    uint8_t stencil_ref = 0;
+    uint8_t stencil_mask = 0;
+    uint64_t submission = 0;
+    // Path A (kDiffProj / kRigid) fields; kSkinned also uses wvp_cur / wvp_prev for VP matrices.
+    uint16_t vs_module_id = 0;
+    uint16_t mv_layout_id = 0;
+    VkPipelineLayout mv_layout = VK_NULL_HANDLE;
+    std::array<uint32_t, rex::graphics::SpirvShaderTranslator::kConstantBufferCount>
+        dyn_offsets{};
+    VkDescriptorSet vs_tex_set = VK_NULL_HANDLE;
+    double world_cur[4][4]{};
+    bool has_world = false;
+    double wvp_cur[4][4]{};
+    double wvp_prev[4][4]{};
+    bool has_prev = false;
+    // Path B (kSkinned) fields.
+    uint32_t cur_vb_word_off = 0;
+    uint32_t prev_vb_word_off = 0;
+    uint64_t prev_vb_submission = 0;
+    uint32_t stride_words = 0;
+    uint32_t endian_swap = 0;
+    int32_t base_vertex = 0;
+    uint32_t clamp_min = 0;
+    uint32_t clamp_max = 0;
+    std::array<float, 3> ndc_scale{};
+    std::array<float, 3> ndc_offset{};
+  };
+  using ObjectMvHistoryMap =
+      std::unordered_map<ObjectMvBucketKey, std::vector<ObjectMvHistoryEntry>,
+                         ObjectMvBucketKey::Hasher>;
+
+  bool object_mv_enabled_ = false;
+  int32_t mv_debug_mode_ = 0;
+  bool logged_obj_mv_first_a_ = false;
+  bool logged_obj_mv_first_b_ = false;
+  uint16_t reproj_mv_fs_id_ = 0;
+  uint16_t skinned_mv_vs_id_ = 0;
+  uint16_t skinned_mv_fs_id_ = 0;
+  uint16_t mv_debug_mask_fs_id_ = 0;
+  const PipelineLayoutEntry* skinned_mv_layout_ = nullptr;
+  VkDescriptorSetLayout mv_debug_set_layout_ = VK_NULL_HANDLE;
+  VkPipelineLayout mv_debug_pipeline_layout_ = VK_NULL_HANDLE;
+  VkPipeline mv_debug_pipeline_ = VK_NULL_HANDLE;
+  VkImage mv_debug_mask_image_ = VK_NULL_HANDLE;
+  VkDeviceMemory mv_debug_mask_memory_ = VK_NULL_HANDLE;
+  VkImageView mv_debug_mask_view_ = VK_NULL_HANDLE;
+  VkExtent2D mv_debug_mask_extent_{0, 0};
+  VkImageLayout mv_debug_mask_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+  ObjectMvHistoryMap prev_object_mv_history_;
+  ObjectMvHistoryMap cur_object_mv_history_;
+  std::vector<PendingObjectMvDraw> pending_object_mv_draws_;
+  std::vector<PendingObjectMvDraw> pending_rigid_candidates_;
+  bool has_prev_diff_proj_vsp_ = false;
+  double prev_diff_proj_vsp_[4][4]{};
+  float prev_diff_proj_scale_ = 0.0f;
+  bool has_cur_diff_proj_vsp_ = false;
+  double cur_diff_proj_vsp_[4][4]{};
+  float cur_diff_proj_scale_ = 0.0f;
 
   std::array<SubmissionSlot, kSubmissionSlotCount> slots_{};
   uint32_t current_slot_ = 0;
@@ -550,6 +683,10 @@ class NativeRenderer {
     uint64_t upscale_resets_no_history = 0;
     uint64_t upscale_resets_cut = 0;
     uint64_t jittered_draws = 0;
+    uint64_t obj_mv_draws = 0;
+    uint64_t obj_mv_skinned = 0;
+    uint64_t obj_mv_reproj = 0;
+    uint64_t obj_mv_dropped = 0;
     uint64_t submissions = 0;
     uint64_t presents_frontbuffer = 0;
     uint64_t presents_fallback = 0;

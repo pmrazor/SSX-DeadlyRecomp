@@ -413,6 +413,89 @@ SurfaceSize ReadClampedSurfaceSize(uint8_t* base, uint32_t pitch, uint32_t surf_
   return sz;
 }
 
+bool IsFiniteMatrix4x3NonZero(const std::array<float, 4>* rows) noexcept {
+  float max_abs = 0.0f;
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 3; ++c) {
+      const float v = rows[r][c];
+      if (!std::isfinite(v)) {
+        return false;
+      }
+      max_abs = std::max(max_abs, std::fabs(v));
+    }
+  }
+  return max_abs > 1e-6f;
+}
+
+void Force4x3RowWorld(const std::array<float, 4>* rows, double out[4][4]) noexcept {
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 3; ++c) {
+      out[r][c] = double(rows[r][c]);
+    }
+    out[r][3] = (r == 3) ? 1.0 : 0.0;
+  }
+}
+
+void CopyMat4(const std::array<float, 4>* rows, double out[4][4]) noexcept {
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) {
+      out[r][c] = double(rows[r][c]);
+    }
+  }
+}
+
+double MaxAbsDiff4x3(const double a[4][4], const double b[4][4]) noexcept {
+  double max_d = 0.0;
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 3; ++c) {
+      max_d = std::max(max_d, std::fabs(a[r][c] - b[r][c]));
+    }
+  }
+  return max_d;
+}
+
+double ComputeMaxMvDeltaPx(const double reproj_obj[4][4], const double reproj_cam[4][4],
+                           double width, double height, bool has_extra,
+                           const double extra_ndc[3]) noexcept {
+  static constexpr double kXY[3] = {-0.8, 0.0, 0.8};
+  static constexpr double kZ[4] = {0.1, 0.5, 0.9, 0.99};
+  double max_err = 0.0;
+  auto eval_pt = [&](double x, double y, double z) {
+    const double clip[4] = {x, y, z, 1.0};
+    double po[4]{}, pc[4]{};
+    for (int c = 0; c < 4; ++c) {
+      po[c] = clip[0] * reproj_obj[0][c] + clip[1] * reproj_obj[1][c] +
+              clip[2] * reproj_obj[2][c] + clip[3] * reproj_obj[3][c];
+      pc[c] = clip[0] * reproj_cam[0][c] + clip[1] * reproj_cam[1][c] +
+              clip[2] * reproj_cam[2][c] + clip[3] * reproj_cam[3][c];
+    }
+    if (po[3] <= 1e-5 || pc[3] <= 1e-5) {
+      return;
+    }
+    const double ox = po[0] / po[3];
+    const double oy = po[1] / po[3];
+    const double cx = pc[0] / pc[3];
+    const double cy = pc[1] / pc[3];
+    if (!std::isfinite(ox) || !std::isfinite(oy) || !std::isfinite(cx) || !std::isfinite(cy)) {
+      return;
+    }
+    const double dx = (ox - cx) * 0.5 * width;
+    const double dy = (cy - oy) * 0.5 * height;
+    max_err = std::max(max_err, std::hypot(dx, dy));
+  };
+  for (double x : kXY) {
+    for (double y : kXY) {
+      for (double z : kZ) {
+        eval_pt(x, y, z);
+      }
+    }
+  }
+  if (has_extra && extra_ndc) {
+    eval_pt(extra_ndc[0], extra_ndc[1], extra_ndc[2]);
+  }
+  return max_err;
+}
+
 }  // namespace
 
 const NativeRenderer::DrawShaderEntry* NativeRenderer::ResolveCachedDrawShadersLocked(
@@ -497,6 +580,10 @@ const NativeRenderer::DrawShaderEntry* NativeRenderer::ResolveCachedDrawShadersL
 
   // Precompute vertex fetch metadata (set bits of vertex_fetch_bitmap + boundability).
   slot.vfetch_specs.clear();
+  slot.skinned_mv_pos_valid = false;
+  slot.skinned_mv_pos_fc = 0;
+  slot.skinned_mv_pos_stride_words = 0;
+  slot.skinned_mv_pos_offset_words = 0;
   const auto& vs_map = vs.shader->constant_register_map();
   const auto& vbindings = vs.shader->vertex_bindings();
   for (uint32_t i = 0; i < 3u; ++i) {
@@ -535,6 +622,19 @@ const NativeRenderer::DrawShaderEntry* NativeRenderer::ResolveCachedDrawShadersL
           max_s1 = std::max(max_s1, s1);
           min_off = std::min(min_off, off);
           max_off = std::max(max_off, off);
+          const uint32_t eff_stride =
+              vb.stride_words > 0u ? vb.stride_words : fi.attributes.stride;
+          if ((fi.attributes.data_format == xenos::VertexFormat::k_32_32_32_32_FLOAT ||
+               fi.attributes.data_format == xenos::VertexFormat::k_32_32_32_FLOAT) &&
+              fi.attributes.offset >= 0 && eff_stride >= 3u) {
+            const bool is_primary_vf0 = (vb.fetch_constant == 95u && fi.attributes.offset == 0);
+            if (!slot.skinned_mv_pos_valid || is_primary_vf0) {
+              slot.skinned_mv_pos_valid = true;
+              slot.skinned_mv_pos_fc = uint8_t(vb.fetch_constant);
+              slot.skinned_mv_pos_stride_words = eff_stride;
+              slot.skinned_mv_pos_offset_words = uint32_t(fi.attributes.offset);
+            }
+          }
         }
         if (!boundable) {
           break;
@@ -1080,13 +1180,29 @@ bool NativeRenderer::RunEndOfSceneUpscaleLocked(VkCommandBuffer cmd) {
         if (gpu_timing) {
           GpuTiming().End(cmd);
         }
+        mv_layout_ = VK_IMAGE_LAYOUT_GENERAL;
+
+        bool wrote_debug_mask = false;
+        if (object_mv_enabled_ && !reset &&
+            (!pending_object_mv_draws_.empty() || !pending_rigid_candidates_.empty())) {
+          RunObjectMotionVectorPassLocked(cmd, inputs, cur_vp, cur_inv_vp, prev_scene_vp_, reproj,
+                                          wrote_debug_mask);
+        }
 
         VkImageMemoryBarrier mv_to_read = mv_to_gen;
-        mv_to_read.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        if (mv_layout_ == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+          mv_to_read.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+          mv_to_read.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        } else {
+          mv_to_read.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+          mv_to_read.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        }
         mv_to_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        mv_to_read.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
         mv_to_read.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        dfn.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        dfn.vkCmdPipelineBarrier(cmd,
+                                 mv_layout_ == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                                     ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+                                     : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
                                  &mv_to_read);
         mv_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -1095,6 +1211,54 @@ bool NativeRenderer::RunEndOfSceneUpscaleLocked(VkCommandBuffer cmd) {
         inputs.motion_vectors_view = mv_view_;
         inputs.motion_vectors_format = VK_FORMAT_R16G16_SFLOAT;
         inputs.motion_vectors_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+        inputs.jitter_x = frame_jitter_x_;
+        inputs.jitter_y = frame_jitter_y_;
+        inputs.reset = reset;
+
+        if (has_cur_vp) {
+          std::memcpy(prev_scene_vp_, cur_vp, sizeof(prev_scene_vp_));
+          std::memcpy(prev_scene_inv_vp_, cur_inv_vp, sizeof(prev_scene_inv_vp_));
+          has_prev_scene_vp_ = true;
+          prev_scene_extent_ = inputs.input_extent;
+        } else {
+          has_prev_scene_vp_ = false;
+        }
+
+        if (gpu_timing) {
+          GpuTiming().Begin(cmd, GpuCategory::kUpscale, upscaler_->Name());
+        }
+        const bool ok = upscaler_->Execute(inputs);
+        if (gpu_timing) {
+          GpuTiming().End(cmd);
+        }
+
+        // NGX / external upscaler backends modify Vulkan command buffer pipeline, descriptor set,
+        // and dynamic state bindings (DLSS Programming Guide §5.4).
+        recorded_ = RecordedDrawState{};
+        bound_index_buffer_ = VK_NULL_HANDLE;
+        bound_index_type_ = VK_INDEX_TYPE_MAX_ENUM;
+
+        if (ok) {
+          if (mv_debug_mode_ != 0) {
+            RunMvDebugOverlayLocked(cmd, inputs, wrote_debug_mask);
+          }
+          texture_manager_->FinishUpscale(pending_scene_color_key_, open_submission_,
+                                          inputs.color_in_layout);
+          ++stats_.upscales;
+          ran_upscale_this_frame_ = true;
+          had_scene_last_frame_ = true;
+          if (ShouldLogDrawsLocked()) {
+            REXLOG_INFO("upscale f{} {}x{} -> {}x{} ({} jit=({:.3f},{:.3f}) reset={})",
+                        frame_index_, inputs.input_extent.width, inputs.input_extent.height,
+                        inputs.output_extent.width, inputs.output_extent.height, upscaler_->Name(),
+                        inputs.jitter_x, inputs.jitter_y, inputs.reset);
+          }
+        } else {
+          ++stats_.upscale_failures;
+        }
+        has_pending_scene_color_ = false;
+        return ok;
       }
     }
 
@@ -1145,6 +1309,684 @@ bool NativeRenderer::RunEndOfSceneUpscaleLocked(VkCommandBuffer cmd) {
   }
   has_pending_scene_color_ = false;
   return ok;
+}
+
+bool NativeRenderer::RunObjectMotionVectorPassLocked(
+    VkCommandBuffer cmd, UpscaleInputs& inputs, const double cur_vp[4][4],
+    const double cur_inv_vp[4][4], const double /*prev_vp*/[4][4],
+    const double reproj_cam[4][4], bool& wrote_debug_mask_out) {
+  wrote_debug_mask_out = false;
+  const uint32_t width = inputs.input_extent.width;
+  const uint32_t height = inputs.input_extent.height;
+  if (width == 0 || height == 0 || !buffer_manager_ || !pipeline_cache_ || !render_target_manager_) {
+    return false;
+  }
+
+  // Pass 2 rigid matching: nearest unconsumed match (< 10 m) for candidates that did not statically
+  // match in TryDrawLocked. Evaluated here so late-frame static trees never lose their match to
+  // newly unculled trees earlier in the frame.
+  for (PendingObjectMvDraw& cand : pending_rigid_candidates_) {
+    if (!cand.has_world) {
+      double w[4][4]{};
+      Multiply4x4(cand.wvp_cur, cur_inv_vp, w);
+      for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 3; ++c) {
+          cand.world_cur[r][c] = w[r][c];
+        }
+        cand.world_cur[r][3] = (r == 3) ? 1.0 : 0.0;
+      }
+      cand.has_world = true;
+    }
+    auto it = prev_object_mv_history_.find(cand.bucket_key);
+    if (it == prev_object_mv_history_.end()) {
+      continue;
+    }
+    std::vector<ObjectMvHistoryEntry>& prev_vec = it->second;
+    bool static_match = false;
+    for (ObjectMvHistoryEntry& pe : prev_vec) {
+      if (pe.matched_this_frame || pe.kind != ObjectMvKind::kRigid) {
+        continue;
+      }
+      double pe_world[4][4]{};
+      if (pe.has_world) {
+        std::memcpy(pe_world, pe.world, sizeof(pe_world));
+      } else {
+        continue;
+      }
+      if (MaxAbsDiff4x3(cand.world_cur, pe_world) < 1e-4) {
+        pe.matched_this_frame = true;
+        static_match = true;
+        break;
+      }
+    }
+    if (static_match) {
+      continue;
+    }
+    ObjectMvHistoryEntry* best = nullptr;
+    double best_dist_sq = 10.0 * 10.0;
+    for (ObjectMvHistoryEntry& pe : prev_vec) {
+      if (pe.matched_this_frame || pe.kind != ObjectMvKind::kRigid || !pe.has_world) {
+        continue;
+      }
+      const double dx = cand.world_cur[3][0] - pe.world[3][0];
+      const double dy = cand.world_cur[3][1] - pe.world[3][1];
+      const double dz = cand.world_cur[3][2] - pe.world[3][2];
+      const double d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 < best_dist_sq) {
+        best_dist_sq = d2;
+        best = &pe;
+      }
+    }
+    if (!best) {
+      continue;
+    }
+    double inv_wvp[4][4]{};
+    if (!Invert4x4(cand.wvp_cur, inv_wvp)) {
+      continue;
+    }
+    double reproj_obj[4][4]{};
+    Multiply4x4(inv_wvp, best->wvp, reproj_obj);
+    double extra_ndc[3]{};
+    bool has_extra = false;
+    double clip_o[4]{};
+    for (int c = 0; c < 4; ++c) {
+      clip_o[c] = cand.world_cur[3][0] * cur_vp[0][c] + cand.world_cur[3][1] * cur_vp[1][c] +
+                  cand.world_cur[3][2] * cur_vp[2][c] + cur_vp[3][c];
+    }
+    if (clip_o[3] > 1e-3) {
+      const double nx = clip_o[0] / clip_o[3];
+      const double ny = clip_o[1] / clip_o[3];
+      const double nz = clip_o[2] / clip_o[3];
+      if (nx >= -1.0 && nx <= 1.0 && ny >= -1.0 && ny <= 1.0 && nz >= 0.0 && nz <= 1.0) {
+        extra_ndc[0] = nx;
+        extra_ndc[1] = ny;
+        extra_ndc[2] = nz;
+        has_extra = true;
+      }
+    }
+    if (ComputeMaxMvDeltaPx(reproj_obj, reproj_cam, double(width), double(height), has_extra,
+                            extra_ndc) > 0.25) {
+      best->matched_this_frame = true;
+      std::memcpy(cand.wvp_prev, best->wvp, sizeof(cand.wvp_prev));
+      cand.has_prev = true;
+      if (pending_object_mv_draws_.size() < kMaxObjectMvDrawsPerFrame) {
+        pending_object_mv_draws_.push_back(cand);
+      } else {
+        ++stats_.obj_mv_dropped;
+      }
+    }
+  }
+
+  if (pending_object_mv_draws_.empty()) {
+    return false;
+  }
+
+  if (!last_scene_depth_rt_ || last_scene_depth_rt_->view == VK_NULL_HANDLE ||
+      last_scene_depth_rt_->samples != VK_SAMPLE_COUNT_1_BIT ||
+      last_scene_depth_rt_->width != width || last_scene_depth_rt_->height != height ||
+      render_target_manager_->NeedsSync(*last_scene_depth_rt_)) {
+    stats_.obj_mv_dropped += pending_object_mv_draws_.size();
+    return false;
+  }
+
+  const uint32_t uniform_alignment =
+      uint32_t(std::max<VkDeviceSize>(vulkan_device_->properties().minUniformBufferOffsetAlignment,
+                                      16u));
+  const VkDeviceSize slot_size = buffer_manager_->slot_size();
+  const uint32_t depth_format = uint32_t(last_scene_depth_rt_->format);
+  const uint32_t zero_stencil[4] = {};
+  const uint32_t zero_blend[6] = {};
+
+  struct PreparedDraw {
+    const PendingObjectMvDraw* draw = nullptr;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    uint32_t ubo_off = 0;
+  };
+  std::vector<PreparedDraw> path_a;
+  std::vector<PreparedDraw> path_b;
+  path_a.reserve(pending_object_mv_draws_.size());
+  path_b.reserve(pending_object_mv_draws_.size());
+
+  bool need_skinned_fs_ubo = false;
+  for (const PendingObjectMvDraw& d : pending_object_mv_draws_) {
+    if (d.depth_rt != last_scene_depth_rt_ || d.submission != open_submission_ ||
+        !d.host_index_count || (d.host_indexed && d.ib_buffer == VK_NULL_HANDLE)) {
+      ++stats_.obj_mv_dropped;
+      continue;
+    }
+    if (d.kind == ObjectMvKind::kSkinned) {
+      if (open_submission_ <= d.prev_vb_submission ||
+          (open_submission_ - d.prev_vb_submission) >= kSubmissionSlotCount ||
+          skinned_mv_vs_id_ == 0u || skinned_mv_fs_id_ == 0u || !skinned_mv_layout_) {
+        ++stats_.obj_mv_dropped;
+        continue;
+      }
+      VkDeviceSize off = 0;
+      uint8_t* dst = buffer_manager_->Allocate(sizeof(SkinnedObjMvVsUbo), uniform_alignment, off);
+      if (!dst || off + 4096u > slot_size) {
+        ++stats_.obj_mv_dropped;
+        continue;
+      }
+      SkinnedObjMvVsUbo ubo{};
+      for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+          ubo.vp_cur[r][c] = float(d.wvp_cur[r][c]);
+          ubo.vp_prev[r][c] = float(d.wvp_prev[r][c]);
+        }
+      }
+      for (int i = 0; i < 3; ++i) {
+        ubo.ndc_scale[i] = d.ndc_scale[i];
+        ubo.ndc_offset[i] = d.ndc_offset[i];
+      }
+      ubo.cur_vb_word_off = d.cur_vb_word_off;
+      ubo.prev_vb_word_off = d.prev_vb_word_off;
+      ubo.stride_words = d.stride_words;
+      ubo.endian_swap = d.endian_swap;
+      ubo.base_vertex = d.base_vertex;
+      ubo.clamp_min = d.clamp_min;
+      ubo.clamp_max = d.clamp_max;
+      ubo.vb_heap_words = uint32_t(buffer_manager_->vb_heap_size() >> 2);
+      std::memcpy(dst, &ubo, sizeof(ubo));
+
+      const bool is_reverse_depth =
+          (d.depth_compare == uint32_t(VK_COMPARE_OP_GREATER) ||
+           d.depth_compare == uint32_t(VK_COMPARE_OP_GREATER_OR_EQUAL));
+      const uint32_t path_b_cmp = is_reverse_depth
+                                      ? uint32_t(VK_COMPARE_OP_GREATER_OR_EQUAL)
+                                      : uint32_t(VK_COMPARE_OP_LESS_OR_EQUAL);
+      const PipelineKey pkey = PipelineKey::Pack(
+          skinned_mv_vs_id_, skinned_mv_fs_id_, skinned_mv_layout_->id,
+          uint32_t(HostTopology(d.host_prim)), d.primitive_restart, d.polygon_mode, d.cull_mode,
+          d.front_face_cw, d.depth_clamp, false, true, false, false, false, path_b_cmp,
+          zero_stencil, zero_stencil, zero_blend, 0x3u, 1u, uint32_t(VK_FORMAT_R16G16_SFLOAT),
+          depth_format);
+      const VkPipeline pipe = pipeline_cache_->GetPipeline(pkey);
+      if (pipe == VK_NULL_HANDLE) {
+        ++stats_.obj_mv_dropped;
+        continue;
+      }
+      need_skinned_fs_ubo = true;
+      path_b.push_back({&d, pipe, uint32_t(off)});
+    } else {
+      if (!d.has_prev || d.vs_module_id == 0u || d.mv_layout_id == 0u ||
+          d.mv_layout == VK_NULL_HANDLE || reproj_mv_fs_id_ == 0u) {
+        ++stats_.obj_mv_dropped;
+        continue;
+      }
+      double inv_wvp[4][4]{};
+      if (!Invert4x4(d.wvp_cur, inv_wvp)) {
+        ++stats_.obj_mv_dropped;
+        continue;
+      }
+      double reproj_obj[4][4]{};
+      Multiply4x4(inv_wvp, d.wvp_prev, reproj_obj);
+
+      VkDeviceSize off = 0;
+      uint8_t* dst = buffer_manager_->Allocate(sizeof(ObjMvReprojUbo), uniform_alignment, off);
+      if (!dst || off + 4096u > slot_size) {
+        ++stats_.obj_mv_dropped;
+        continue;
+      }
+      ObjMvReprojUbo ubo{};
+      for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+          ubo.reproj[r][c] = float(reproj_obj[r][c]);
+        }
+      }
+      ubo.extent[0] = float(width);
+      ubo.extent[1] = float(height);
+      ubo.inv_extent[0] = 1.0f / float(width);
+      ubo.inv_extent[1] = 1.0f / float(height);
+      ubo.jitter_px[0] = -frame_jitter_x_;
+      ubo.jitter_px[1] = -frame_jitter_y_;
+      VkViewport vp = d.viewport;
+      if (vp.width <= 0.0f || vp.height <= 0.0f) {
+        vp = {0.0f, 0.0f, float(width), float(height), 0.0f, 1.0f};
+      }
+      const float z_span = vp.maxDepth - vp.minDepth;
+      if (std::fabs(z_span) > 1e-6f) {
+        ubo.depth_to_ndc[0] = 1.0f / z_span;
+        ubo.depth_to_ndc[1] = -vp.minDepth / z_span;
+      } else {
+        ubo.depth_to_ndc[0] = 1.0f;
+        ubo.depth_to_ndc[1] = 0.0f;
+      }
+      std::memcpy(dst, &ubo, sizeof(ubo));
+
+      uint32_t path_a_depth_cmp = uint32_t(VK_COMPARE_OP_EQUAL);
+      bool path_a_stencil_test = false;
+      uint32_t path_a_stencil[4] = {};
+      if (d.kind == ObjectMvKind::kDiffProj && d.stencil_wrote_ref) {
+        path_a_depth_cmp = d.depth_compare;
+        path_a_stencil_test = true;
+        path_a_stencil[0] = uint32_t(VK_STENCIL_OP_KEEP);
+        path_a_stencil[1] = uint32_t(VK_STENCIL_OP_KEEP);
+        path_a_stencil[2] = uint32_t(VK_STENCIL_OP_KEEP);
+        path_a_stencil[3] = uint32_t(VK_COMPARE_OP_EQUAL);
+      }
+
+      const PipelineKey pkey = PipelineKey::Pack(
+          d.vs_module_id, reproj_mv_fs_id_, d.mv_layout_id,
+          uint32_t(HostTopology(d.host_prim)), d.primitive_restart, d.polygon_mode, d.cull_mode,
+          d.front_face_cw, d.depth_clamp, false, true, false, path_a_stencil_test, false,
+          path_a_depth_cmp, path_a_stencil, path_a_stencil, zero_blend, 0x3u, 1u,
+          uint32_t(VK_FORMAT_R16G16_SFLOAT), depth_format);
+      const VkPipeline pipe = pipeline_cache_->GetPipeline(pkey);
+      if (pipe == VK_NULL_HANDLE) {
+        ++stats_.obj_mv_dropped;
+        continue;
+      }
+      path_a.push_back({&d, pipe, uint32_t(off)});
+    }
+  }
+
+  uint32_t skinned_fs_ubo_off = 0;
+  if (need_skinned_fs_ubo) {
+    VkDeviceSize fs_off = 0;
+    uint8_t* fs_dst = buffer_manager_->Allocate(sizeof(SkinnedObjMvFsUbo), uniform_alignment, fs_off);
+    if (!fs_dst || fs_off + 4096u > slot_size) {
+      stats_.obj_mv_dropped += path_b.size();
+      path_b.clear();
+    } else {
+      SkinnedObjMvFsUbo fs_ubo{};
+      fs_ubo.extent[0] = float(width);
+      fs_ubo.extent[1] = float(height);
+      std::memcpy(fs_dst, &fs_ubo, sizeof(fs_ubo));
+      skinned_fs_ubo_off = uint32_t(fs_off);
+    }
+  }
+
+  if (path_a.empty() && path_b.empty()) {
+    return false;
+  }
+
+  const auto& dfn = vulkan_device_->functions();
+  const SubmissionSlot& slot = slots_[current_slot_];
+  const bool gpu_timing = GpuTiming().enabled();
+
+  // Barriers before dynamic rendering.
+  {
+    VkImageMemoryBarrier mv_to_att{};
+    mv_to_att.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    mv_to_att.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mv_to_att.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    mv_to_att.oldLayout = mv_layout_;
+    mv_to_att.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    mv_to_att.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    mv_to_att.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    mv_to_att.image = mv_image_;
+    mv_to_att.subresourceRange =
+        rex::ui::vulkan::util::InitializeSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT);
+    dfn.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0,
+                             nullptr, 1, &mv_to_att);
+    mv_layout_ = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  }
+  render_target_manager_->TransitionToDepthStencilReadOnly(*last_scene_depth_rt_, cmd);
+  if (inputs.depth_in == last_scene_depth_rt_->image) {
+    inputs.depth_in_layout = last_scene_depth_rt_->layout;
+  }
+
+  const VkAttachmentStoreOp ds_store_op =
+      (vulkan_device_->properties().apiVersion >= VK_MAKE_API_VERSION(0, 1, 3, 0))
+          ? VK_ATTACHMENT_STORE_OP_NONE
+          : VK_ATTACHMENT_STORE_OP_STORE;
+
+  VkRenderingAttachmentInfo color_att{};
+  color_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+  color_att.imageView = mv_view_;
+  color_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  color_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+  color_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
+  VkRenderingAttachmentInfo depth_att{};
+  depth_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+  depth_att.imageView = last_scene_depth_rt_->view;
+  depth_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+  depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+  depth_att.storeOp = ds_store_op;
+
+  VkRenderingAttachmentInfo stencil_att = depth_att;
+
+  VkRenderingInfo render_info{};
+  render_info.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+  render_info.renderArea = {{0, 0}, {width, height}};
+  render_info.layerCount = 1;
+  render_info.colorAttachmentCount = 1;
+  render_info.pColorAttachments = &color_att;
+  render_info.pDepthAttachment = &depth_att;
+  render_info.pStencilAttachment = &stencil_att;
+
+  auto clamp_scissor = [&](const VkRect2D& src) -> VkRect2D {
+    VkRect2D r{};
+    r.offset.x = std::clamp(src.offset.x, 0, int32_t(width));
+    r.offset.y = std::clamp(src.offset.y, 0, int32_t(height));
+    r.extent.width = std::min(src.extent.width, width - uint32_t(r.offset.x));
+    r.extent.height = std::min(src.extent.height, height - uint32_t(r.offset.y));
+    return r;
+  };
+
+  auto record_pass_draws = [&](const std::vector<PreparedDraw>& list, bool is_path_b,
+                               uint32_t fs_ubo_override, bool override_fs_ubo,
+                               VkPipeline& cur_pipe, VkBuffer& cur_ib, VkIndexType& cur_ib_type) {
+    for (const PreparedDraw& p : list) {
+      const PendingObjectMvDraw& d = *p.draw;
+      if (cur_pipe != p.pipeline) {
+        dfn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.pipeline);
+        cur_pipe = p.pipeline;
+      }
+      const VkPipelineLayout pipe_layout =
+          is_path_b ? skinned_mv_layout_->layout : d.mv_layout;
+      dfn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_layout, 0, 1,
+                                  &slot.shared_memory_set, 0, nullptr);
+      uint32_t dyn_offs[SpirvShaderTranslator::kConstantBufferCount]{};
+      if (is_path_b) {
+        dyn_offs[SpirvShaderTranslator::kConstantBufferFloatVertex] = p.ubo_off;
+        dyn_offs[SpirvShaderTranslator::kConstantBufferFloatPixel] =
+            override_fs_ubo ? fs_ubo_override : skinned_fs_ubo_off;
+      } else {
+        std::memcpy(dyn_offs, d.dyn_offsets.data(), sizeof(dyn_offs));
+        dyn_offs[SpirvShaderTranslator::kConstantBufferFloatPixel] =
+            override_fs_ubo ? fs_ubo_override : p.ubo_off;
+        if (d.vs_tex_set != VK_NULL_HANDLE) {
+          dfn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_layout,
+                                      SpirvShaderTranslator::kDescriptorSetTexturesVertex, 1,
+                                      &d.vs_tex_set, 0, nullptr);
+        }
+      }
+      dfn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_layout, 1, 1,
+                                  &slot.constants_set, SpirvShaderTranslator::kConstantBufferCount,
+                                  dyn_offs);
+      VkViewport vp = d.viewport;
+      if (vp.width <= 0.0f || vp.height <= 0.0f) {
+        vp = {0.0f, 0.0f, float(width), float(height), 0.0f, 1.0f};
+      }
+      dfn.vkCmdSetViewport(cmd, 0, 1, &vp);
+      const VkRect2D sc = clamp_scissor(d.scissor);
+      dfn.vkCmdSetScissor(cmd, 0, 1, &sc);
+      if (is_path_b) {
+        const bool is_reverse_depth =
+            (d.depth_compare == uint32_t(VK_COMPARE_OP_GREATER) ||
+             d.depth_compare == uint32_t(VK_COMPARE_OP_GREATER_OR_EQUAL));
+        const float bias_sign = is_reverse_depth ? 1.0f : -1.0f;
+        dfn.vkCmdSetDepthBias(cmd, d.depth_bias_constant + bias_sign * 2.0f, 0.0f,
+                              d.depth_bias_slope + bias_sign * 1.0f);
+      } else {
+        dfn.vkCmdSetDepthBias(cmd, d.depth_bias_constant, 0.0f, d.depth_bias_slope);
+        if (d.kind == ObjectMvKind::kDiffProj && d.stencil_wrote_ref) {
+          dfn.vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, d.stencil_ref);
+          dfn.vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, d.stencil_mask);
+        }
+      }
+      if (d.host_indexed) {
+        if (cur_ib != d.ib_buffer || cur_ib_type != d.index_type) {
+          dfn.vkCmdBindIndexBuffer(cmd, d.ib_buffer, 0, d.index_type);
+          cur_ib = d.ib_buffer;
+          cur_ib_type = d.index_type;
+        }
+        dfn.vkCmdDrawIndexed(cmd, d.host_index_count, 1, d.first_index, 0, 0);
+      } else {
+        dfn.vkCmdDraw(cmd, d.host_index_count, 1, 0, 0);
+      }
+    }
+  };
+
+  if (!logged_obj_mv_first_a_ && !path_a.empty()) {
+    logged_obj_mv_first_a_ = true;
+    const PendingObjectMvDraw& s0 = *path_a.front().draw;
+    REXLOG_INFO(
+        "NativeRenderer object_mv first path_a: count={} kind={} zfunc={} vp_z=[{:.2f},{:.2f}] "
+        "stencil_wrote_ref={} sref={} smask=0x{:02X} res={}x{}",
+        path_a.size(), int(s0.kind), s0.depth_compare, s0.viewport.minDepth,
+        s0.viewport.maxDepth, s0.stencil_wrote_ref, s0.stencil_ref, s0.stencil_mask, width,
+        height);
+  }
+  if (!logged_obj_mv_first_b_ && !path_b.empty()) {
+    logged_obj_mv_first_b_ = true;
+    const PendingObjectMvDraw& s0 = *path_b.front().draw;
+    REXLOG_INFO(
+        "NativeRenderer object_mv first path_b: count={} zfunc={} vp_z=[{:.2f},{:.2f}] "
+        "res={}x{}",
+        path_b.size(), s0.depth_compare, s0.viewport.minDepth, s0.viewport.maxDepth, width,
+        height);
+  }
+  const uint32_t total_drawn = uint32_t(path_a.size() + path_b.size());
+  if (gpu_timing) {
+    GpuTiming().Begin(cmd, GpuCategory::kUpscale, "object_mv");
+  }
+  dfn.vkCmdBeginRendering(cmd, &render_info);
+  const float zero_blend_consts[4] = {};
+  dfn.vkCmdSetBlendConstants(cmd, zero_blend_consts);
+  dfn.vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0u);
+  dfn.vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0u);
+  dfn.vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0u);
+
+  VkPipeline cur_pipe = VK_NULL_HANDLE;
+  VkBuffer cur_ib = VK_NULL_HANDLE;
+  VkIndexType cur_ib_type = VK_INDEX_TYPE_MAX_ENUM;
+  record_pass_draws(path_a, false, 0u, false, cur_pipe, cur_ib, cur_ib_type);
+  record_pass_draws(path_b, true, 0u, false, cur_pipe, cur_ib, cur_ib_type);
+  dfn.vkCmdEndRendering(cmd);
+  if (gpu_timing) {
+    GpuTiming().End(cmd, total_drawn);
+  }
+
+  stats_.obj_mv_draws += total_drawn;
+  stats_.obj_mv_reproj += path_a.size();
+  stats_.obj_mv_skinned += path_b.size();
+
+  if (mv_debug_mode_ == 1 && mv_debug_mask_fs_id_ != 0u &&
+      EnsureMvDebugMaskImageLocked(inputs.input_extent)) {
+    VkDeviceSize off_a = 0, off_b = 0;
+    uint8_t* ptr_a = buffer_manager_->Allocate(sizeof(MvDebugMaskUbo), uniform_alignment, off_a);
+    uint8_t* ptr_b = buffer_manager_->Allocate(sizeof(MvDebugMaskUbo), uniform_alignment, off_b);
+    if (ptr_a && ptr_b && off_a + 4096u <= slot_size && off_b + 4096u <= slot_size) {
+      MvDebugMaskUbo ubo_a{0.5f, {}};
+      MvDebugMaskUbo ubo_b{1.0f, {}};
+      std::memcpy(ptr_a, &ubo_a, sizeof(ubo_a));
+      std::memcpy(ptr_b, &ubo_b, sizeof(ubo_b));
+
+      std::vector<PreparedDraw> dbg_a;
+      std::vector<PreparedDraw> dbg_b;
+      dbg_a.reserve(path_a.size());
+      dbg_b.reserve(path_b.size());
+      for (const PreparedDraw& p : path_a) {
+        const PendingObjectMvDraw& d = *p.draw;
+        uint32_t path_a_depth_cmp = uint32_t(VK_COMPARE_OP_EQUAL);
+        bool path_a_stencil_test = false;
+        uint32_t path_a_stencil[4] = {};
+        if (d.kind == ObjectMvKind::kDiffProj && d.stencil_wrote_ref) {
+          path_a_depth_cmp = d.depth_compare;
+          path_a_stencil_test = true;
+          path_a_stencil[0] = uint32_t(VK_STENCIL_OP_KEEP);
+          path_a_stencil[1] = uint32_t(VK_STENCIL_OP_KEEP);
+          path_a_stencil[2] = uint32_t(VK_STENCIL_OP_KEEP);
+          path_a_stencil[3] = uint32_t(VK_COMPARE_OP_EQUAL);
+        }
+        const PipelineKey pkey = PipelineKey::Pack(
+            d.vs_module_id, mv_debug_mask_fs_id_, d.mv_layout_id,
+            uint32_t(HostTopology(d.host_prim)), d.primitive_restart, d.polygon_mode, d.cull_mode,
+            d.front_face_cw, d.depth_clamp, false, true, false, path_a_stencil_test, false,
+            path_a_depth_cmp, path_a_stencil, path_a_stencil, zero_blend, 0x1u, 1u,
+            uint32_t(VK_FORMAT_R8_UNORM), depth_format);
+        const VkPipeline pipe = pipeline_cache_->GetPipeline(pkey);
+        if (pipe != VK_NULL_HANDLE) {
+          dbg_a.push_back({&d, pipe, p.ubo_off});
+        }
+      }
+      for (const PreparedDraw& p : path_b) {
+        const PendingObjectMvDraw& d = *p.draw;
+        const bool is_reverse_depth =
+            (d.depth_compare == uint32_t(VK_COMPARE_OP_GREATER) ||
+             d.depth_compare == uint32_t(VK_COMPARE_OP_GREATER_OR_EQUAL));
+        const uint32_t path_b_cmp = is_reverse_depth
+                                        ? uint32_t(VK_COMPARE_OP_GREATER_OR_EQUAL)
+                                        : uint32_t(VK_COMPARE_OP_LESS_OR_EQUAL);
+        const PipelineKey pkey = PipelineKey::Pack(
+            skinned_mv_vs_id_, mv_debug_mask_fs_id_, skinned_mv_layout_->id,
+            uint32_t(HostTopology(d.host_prim)), d.primitive_restart, d.polygon_mode, d.cull_mode,
+            d.front_face_cw, d.depth_clamp, false, true, false, false, false, path_b_cmp,
+            zero_stencil, zero_stencil, zero_blend, 0x1u, 1u, uint32_t(VK_FORMAT_R8_UNORM),
+            depth_format);
+        const VkPipeline pipe = pipeline_cache_->GetPipeline(pkey);
+        if (pipe != VK_NULL_HANDLE) {
+          dbg_b.push_back({&d, pipe, p.ubo_off});
+        }
+      }
+
+      VkImageMemoryBarrier mask_to_att{};
+      mask_to_att.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+      mask_to_att.srcAccessMask =
+          (mv_debug_mask_layout_ == VK_IMAGE_LAYOUT_UNDEFINED) ? 0u : VK_ACCESS_SHADER_READ_BIT;
+      mask_to_att.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+      mask_to_att.oldLayout = mv_debug_mask_layout_;
+      mask_to_att.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      mask_to_att.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      mask_to_att.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      mask_to_att.image = mv_debug_mask_image_;
+      mask_to_att.subresourceRange =
+          rex::ui::vulkan::util::InitializeSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT);
+      dfn.vkCmdPipelineBarrier(cmd,
+                               mv_debug_mask_layout_ == VK_IMAGE_LAYOUT_UNDEFINED
+                                   ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+                                   : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0,
+                               nullptr, 1, &mask_to_att);
+
+      VkRenderingAttachmentInfo mask_att{};
+      mask_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+      mask_att.imageView = mv_debug_mask_view_;
+      mask_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      mask_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      mask_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      render_info.pColorAttachments = &mask_att;
+
+      dfn.vkCmdBeginRendering(cmd, &render_info);
+      dfn.vkCmdSetBlendConstants(cmd, zero_blend_consts);
+      dfn.vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0u);
+      dfn.vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0u);
+      dfn.vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0u);
+
+      cur_pipe = VK_NULL_HANDLE;
+      cur_ib = VK_NULL_HANDLE;
+      cur_ib_type = VK_INDEX_TYPE_MAX_ENUM;
+      record_pass_draws(dbg_a, false, uint32_t(off_a), true, cur_pipe, cur_ib, cur_ib_type);
+      record_pass_draws(dbg_b, true, uint32_t(off_b), true, cur_pipe, cur_ib, cur_ib_type);
+      dfn.vkCmdEndRendering(cmd);
+
+      VkImageMemoryBarrier mask_to_read = mask_to_att;
+      mask_to_read.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+      mask_to_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+      mask_to_read.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      mask_to_read.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      dfn.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                               &mask_to_read);
+      mv_debug_mask_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      wrote_debug_mask_out = true;
+    }
+  }
+
+  if (inputs.depth_in == last_scene_depth_rt_->image) {
+    render_target_manager_->TransitionToShaderRead(*last_scene_depth_rt_, cmd);
+    inputs.depth_in_layout = last_scene_depth_rt_->layout;
+  }
+
+  recorded_ = RecordedDrawState{};
+  bound_index_buffer_ = VK_NULL_HANDLE;
+  bound_index_type_ = VK_INDEX_TYPE_MAX_ENUM;
+  return true;
+}
+
+void NativeRenderer::RunMvDebugOverlayLocked(VkCommandBuffer cmd, const UpscaleInputs& inputs,
+                                             bool has_debug_mask) {
+  if (mv_debug_mode_ == 0 || mv_debug_pipeline_ == VK_NULL_HANDLE ||
+      inputs.color_out == VK_NULL_HANDLE || inputs.color_out_view == VK_NULL_HANDLE ||
+      inputs.color_out_format != VK_FORMAT_R8G8B8A8_UNORM ||
+      inputs.motion_vectors_view == VK_NULL_HANDLE) {
+    return;
+  }
+  const auto& dfn = vulkan_device_->functions();
+  VkDescriptorSet dbg_set = VK_NULL_HANDLE;
+  VkDescriptorSetAllocateInfo alloc_info{};
+  alloc_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+  alloc_info.descriptorPool = slots_[current_slot_].transient_pool;
+  alloc_info.descriptorSetCount = 1;
+  alloc_info.pSetLayouts = &mv_debug_set_layout_;
+  if (dfn.vkAllocateDescriptorSets(vulkan_device_->device(), &alloc_info, &dbg_set) != VK_SUCCESS) {
+    return;
+  }
+  const VkImageView mask_view =
+      (has_debug_mask && mv_debug_mask_view_ != VK_NULL_HANDLE) ? mv_debug_mask_view_
+                                                                : inputs.motion_vectors_view;
+  VkDescriptorImageInfo mv_info{mv_sampler_, inputs.motion_vectors_view,
+                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  VkDescriptorImageInfo mask_info{mv_sampler_, mask_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  VkDescriptorImageInfo out_info{VK_NULL_HANDLE, inputs.color_out_view, VK_IMAGE_LAYOUT_GENERAL};
+  VkWriteDescriptorSet writes[3]{};
+  writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  writes[0].dstSet = dbg_set;
+  writes[0].dstBinding = 0;
+  writes[0].descriptorCount = 1;
+  writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+  writes[0].pImageInfo = &mv_info;
+  writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  writes[1].dstSet = dbg_set;
+  writes[1].dstBinding = 1;
+  writes[1].descriptorCount = 1;
+  writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+  writes[1].pImageInfo = &mask_info;
+  writes[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  writes[2].dstSet = dbg_set;
+  writes[2].dstBinding = 2;
+  writes[2].descriptorCount = 1;
+  writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+  writes[2].pImageInfo = &out_info;
+  dfn.vkUpdateDescriptorSets(vulkan_device_->device(), 3, writes, 0, nullptr);
+
+  VkImageMemoryBarrier to_gen{};
+  to_gen.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+  to_gen.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+  to_gen.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+  to_gen.oldLayout = inputs.color_out_layout;
+  to_gen.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+  to_gen.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  to_gen.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  to_gen.image = inputs.color_out;
+  to_gen.subresourceRange =
+      rex::ui::vulkan::util::InitializeSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT);
+  dfn.vkCmdPipelineBarrier(cmd,
+                           VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                           &to_gen);
+
+  MvDebugPushConstants pc{};
+  pc.out_extent[0] = inputs.output_extent.width;
+  pc.out_extent[1] = inputs.output_extent.height;
+  pc.in_extent[0] = inputs.input_extent.width;
+  pc.in_extent[1] = inputs.input_extent.height;
+  pc.mode = uint32_t(mv_debug_mode_);
+  pc.has_mask = has_debug_mask ? 1u : 0u;
+  dfn.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mv_debug_pipeline_);
+  dfn.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mv_debug_pipeline_layout_, 0, 1,
+                              &dbg_set, 0, nullptr);
+  dfn.vkCmdPushConstants(cmd, mv_debug_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc),
+                         &pc);
+  dfn.vkCmdDispatch(cmd, (inputs.output_extent.width + 15u) / 16u,
+                    (inputs.output_extent.height + 7u) / 8u, 1u);
+
+  VkImageMemoryBarrier to_read = to_gen;
+  to_read.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+  to_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+  to_read.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+  to_read.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  dfn.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           0, 0, nullptr, 0, nullptr, 1, &to_read);
 }
 
 bool NativeRenderer::GetBoundRenderTargetsLocked(uint8_t* base, uint32_t dev, bool need_color,
@@ -1725,6 +2567,11 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
   };
   std::array<DiagVbInfo, 16> diag_vbs{};
   uint32_t diag_vb_count = 0;
+  bool obj_mv_has_pos_vb = false;
+  uint32_t obj_mv_pos_vb_phys = 0;
+  uint32_t obj_mv_pos_vb_word_off = 0;
+  uint32_t obj_mv_pos_vb_endian = 0;
+  bool obj_mv_pos_vb_transient = false;
   auto fnv1a_64 = [](const uint8_t* ptr, uint32_t len) noexcept -> uint64_t {
     uint64_t h = 14695981039346656037ull;
     if (!ptr || len == 0u) {
@@ -1764,6 +2611,14 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
       f.address = uint32_t(up_offset >> 2);
       f.endian = xenos::Endian::k8in32;
       f.size = ((up_bytes + 3u) >> 2) & 0xFFFFFFu;
+      if (object_mv_enabled_ && is_scene_3d_draw && dse->skinned_mv_pos_valid &&
+          vfetch_index == dse->skinned_mv_pos_fc && up_bytes > 0u) {
+        obj_mv_has_pos_vb = true;
+        obj_mv_pos_vb_phys = req.up_data;
+        obj_mv_pos_vb_word_off = f.address + dse->skinned_mv_pos_offset_words;
+        obj_mv_pos_vb_endian = uint32_t(f.endian);
+        obj_mv_pos_vb_transient = true;
+      }
     } else {
       if (f.type != xenos::FetchConstantType::kVertex) {
         if (warned_keys_.insert(0x300000000ull | f.dword_0).second) {
@@ -1799,6 +2654,14 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
         if (!buffer_manager_->ResolveVertexBuffer(src, phys, bytes, in_range, range_start,
                                                   range_end, off)) {
           return DrawResult::kOutOfSpace;
+        }
+        if (object_mv_enabled_ && is_scene_3d_draw && dse->skinned_mv_pos_valid &&
+            vfetch_index == dse->skinned_mv_pos_fc) {
+          obj_mv_has_pos_vb = true;
+          obj_mv_pos_vb_phys = phys;
+          obj_mv_pos_vb_word_off = uint32_t(off >> 2) + dse->skinned_mv_pos_offset_words;
+          obj_mv_pos_vb_endian = uint32_t(f.endian);
+          obj_mv_pos_vb_transient = (off >= BufferManager::kVbStaticSize);
         }
         if (log_obj_mv && is_scene_3d_draw && diag_vb_count < diag_vbs.size()) {
           uint32_t stride_bytes =
@@ -2509,6 +3372,287 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
   }
   ++current_pass_draws_;
   lap.Mark(PerfStage::kRecord);
+
+  if (object_mv_enabled_ && is_scene_3d_draw && depth_written &&
+      depth_rt == last_scene_depth_rt_ && last_scene_depth_rt_ != nullptr &&
+      !dse->vs_float_plan.dynamic_addressing) {
+    const uint64_t vs_m0 = dse->vs_float_plan.used_mask[0];
+    const bool vs_uses_w244 = (vs_m3 & (0x7ull << 52)) == (0x7ull << 52);
+    const bool vs_uses_w180 = (vs_m2 & (0x7ull << 52)) == (0x7ull << 52);
+    ObjectMvBucketKey bkey{};
+    bkey.vs_hash = vs.ucode_hash;
+    bkey.ib_phys = (req.kind == DrawKind::kIndexed) ? GuestToPhysical(ib_addr) : 0u;
+    bkey.ib_count = req.count;
+    bkey.ib_start = req.start;
+    bkey.base_vertex = vertex_base_index;
+
+    auto populate_common = [&](PendingObjectMvDraw& out) {
+      out.bucket_key = bkey;
+      out.depth_rt = depth_rt;
+      out.host_indexed = host_indexed;
+      out.ib_buffer = ib.buffer;
+      out.index_type = ib.index_type;
+      out.first_index = ib.first_index;
+      out.host_index_count = conv.host_index_count;
+      out.primitive_restart = conv.restart;
+      out.host_prim = conv.host_prim;
+      out.cull_mode = cull_mode;
+      out.front_face_cw = front_face_cw;
+      out.polygon_mode = polygon_mode;
+      out.depth_clamp = depth_clamp;
+      out.viewport = viewport;
+      out.scissor = scissor_rect;
+      out.depth_bias_constant = depth_bias_constant;
+      out.depth_bias_slope = depth_bias_slope;
+      out.depth_compare = depth_compare;
+      out.stencil_wrote_ref =
+          normalized_depth.stencil_enable &&
+          normalized_depth.stencilzpass == rex::graphics::xenos::StencilOp::kReplace &&
+          stencil_front.stencilwritemask != 0u;
+      out.stencil_ref = uint8_t(stencil_front.stencilref);
+      out.stencil_mask = uint8_t(stencil_front.stencilwritemask);
+      out.submission = open_submission_;
+    };
+    auto populate_path_a = [&](PendingObjectMvDraw& out) -> bool {
+      if (reproj_mv_fs_id_ == 0u) {
+        return false;
+      }
+      const uint32_t vs_imgs = uint32_t(vs.shader->GetTextureBindingsAfterTranslation().size());
+      const uint32_t vs_smps = uint32_t(vs.shader->GetSamplerBindingsAfterTranslation().size());
+      const PipelineLayoutEntry* mvl = pipeline_cache_->GetPipelineLayout(vs_imgs, vs_smps, 0u, 0u);
+      if (!mvl) {
+        return false;
+      }
+      out.vs_module_id = dse->vs_module_id;
+      out.mv_layout_id = mvl->id;
+      out.mv_layout = mvl->layout;
+      std::memcpy(out.dyn_offsets.data(), dynamic_offsets, sizeof(dynamic_offsets));
+      out.vs_tex_set = texture_sets[0];
+      return true;
+    };
+
+    const bool is_diff_proj =
+        vs_uses_proj && vs_uses_view && vs_uses_w180 && ((vs_m0 & 1ull) != 0ull) &&
+        !blend_enable && std::isfinite(vs_float_consts_[0][0]) &&
+        vs_float_consts_[0][0] > 1.5f && IsFiniteMatrix4x3NonZero(&vs_float_consts_[180]) &&
+        IsFiniteMatrix4x4(&vs_float_consts_[164]) && IsFiniteMatrix4x4(&vs_float_consts_[160]);
+
+    if (is_diff_proj) {
+      double w[4][4]{}, v[4][4]{}, p[4][4]{}, vsp[4][4]{}, wvp[4][4]{};
+      Force4x3RowWorld(&vs_float_consts_[180], w);
+      Force4x3RowWorld(&vs_float_consts_[164], v);
+      CopyMat4(&vs_float_consts_[160], p);
+      const double s = 1.0 / double(vs_float_consts_[0][0]);
+      double vs_mat[4][4]{};
+      for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 3; ++c) {
+          vs_mat[r][c] = v[r][c] * s;
+        }
+        vs_mat[r][3] = v[r][3];
+      }
+      Multiply4x4(vs_mat, p, vsp);
+      Multiply4x4(w, vsp, wvp);
+      std::memcpy(cur_diff_proj_vsp_, vsp, sizeof(cur_diff_proj_vsp_));
+      cur_diff_proj_scale_ = vs_float_consts_[0][0];
+      has_cur_diff_proj_vsp_ = true;
+
+      ObjectMvHistoryEntry hist{};
+      hist.kind = ObjectMvKind::kDiffProj;
+      std::memcpy(hist.wvp, wvp, sizeof(hist.wvp));
+      std::memcpy(hist.world, w, sizeof(hist.world));
+      hist.has_world = true;
+      cur_object_mv_history_[bkey].push_back(hist);
+
+      double wvp_prev[4][4]{};
+      bool has_prev = false;
+      if (auto it = prev_object_mv_history_.find(bkey); it != prev_object_mv_history_.end()) {
+        for (ObjectMvHistoryEntry& pe : it->second) {
+          if (!pe.matched_this_frame && pe.kind == ObjectMvKind::kDiffProj && pe.has_world &&
+              MaxAbsDiff4x3(w, pe.world) < 1e-4) {
+            pe.matched_this_frame = true;
+            std::memcpy(wvp_prev, pe.wvp, sizeof(wvp_prev));
+            has_prev = true;
+            break;
+          }
+        }
+      }
+      if (!has_prev && has_prev_diff_proj_vsp_ &&
+          std::fabs(prev_diff_proj_scale_ - vs_float_consts_[0][0]) < 1e-3f) {
+        Multiply4x4(w, prev_diff_proj_vsp_, wvp_prev);
+        has_prev = true;
+      }
+      if (has_prev) {
+        PendingObjectMvDraw pd{};
+        pd.kind = ObjectMvKind::kDiffProj;
+        populate_common(pd);
+        if (populate_path_a(pd)) {
+          std::memcpy(pd.world_cur, w, sizeof(pd.world_cur));
+          pd.has_world = true;
+          std::memcpy(pd.wvp_cur, wvp, sizeof(pd.wvp_cur));
+          std::memcpy(pd.wvp_prev, wvp_prev, sizeof(pd.wvp_prev));
+          pd.has_prev = true;
+          if (pending_object_mv_draws_.size() < kMaxObjectMvDrawsPerFrame) {
+            pending_object_mv_draws_.push_back(pd);
+          } else {
+            ++stats_.obj_mv_dropped;
+          }
+        }
+      }
+    } else if (vs_uses_w244 || vs_uses_w180 || vs_uses_wvp) {
+      double draw_vp[4][4]{};
+      bool have_vp = false;
+      if (vs_uses_vp && IsFiniteMatrix4x4(&vs_float_consts_[192])) {
+        CopyMat4(&vs_float_consts_[192], draw_vp);
+        have_vp = true;
+      } else if (vs_uses_proj && vs_uses_view && IsFiniteMatrix4x4(&vs_float_consts_[164]) &&
+                 IsFiniteMatrix4x4(&vs_float_consts_[160])) {
+        double v[4][4]{}, p[4][4]{};
+        Force4x3RowWorld(&vs_float_consts_[164], v);
+        CopyMat4(&vs_float_consts_[160], p);
+        Multiply4x4(v, p, draw_vp);
+        have_vp = true;
+      } else if (has_frame_scene_vp_) {
+        std::memcpy(draw_vp, frame_scene_vp_, sizeof(draw_vp));
+        have_vp = true;
+      }
+
+      double w[4][4]{}, wvp[4][4]{};
+      bool has_world = false;
+      bool has_wvp = false;
+      if (vs_uses_w244 && IsFiniteMatrix4x3NonZero(&vs_float_consts_[244]) && have_vp) {
+        Force4x3RowWorld(&vs_float_consts_[244], w);
+        Multiply4x4(w, draw_vp, wvp);
+        has_world = true;
+        has_wvp = true;
+      } else if (vs_uses_w180 && IsFiniteMatrix4x3NonZero(&vs_float_consts_[180]) && have_vp) {
+        Force4x3RowWorld(&vs_float_consts_[180], w);
+        Multiply4x4(w, draw_vp, wvp);
+        has_world = true;
+        has_wvp = true;
+      } else if (vs_uses_wvp && !vs_uses_vp && !vs_uses_proj &&
+                 IsFiniteMatrix4x4(&vs_float_consts_[156])) {
+        CopyMat4(&vs_float_consts_[156], wvp);
+        has_wvp = true;
+      }
+
+      if (has_wvp) {
+        ObjectMvHistoryEntry hist{};
+        hist.kind = ObjectMvKind::kRigid;
+        std::memcpy(hist.wvp, wvp, sizeof(hist.wvp));
+        if (has_world) {
+          std::memcpy(hist.world, w, sizeof(hist.world));
+          hist.has_world = true;
+        }
+        cur_object_mv_history_[bkey].push_back(hist);
+
+        bool static_culled = false;
+        auto it = prev_object_mv_history_.find(bkey);
+        if (has_world && it != prev_object_mv_history_.end()) {
+          for (ObjectMvHistoryEntry& pe : it->second) {
+            if (!pe.matched_this_frame && pe.kind == ObjectMvKind::kRigid && pe.has_world &&
+                MaxAbsDiff4x3(w, pe.world) < 1e-4) {
+              pe.matched_this_frame = true;
+              static_culled = true;
+              break;
+            }
+          }
+        }
+        if (!static_culled && it != prev_object_mv_history_.end() &&
+            pending_rigid_candidates_.size() < kMaxObjectMvDrawsPerFrame) {
+          PendingObjectMvDraw cand{};
+          cand.kind = ObjectMvKind::kRigid;
+          populate_common(cand);
+          if (populate_path_a(cand)) {
+            if (has_world) {
+              std::memcpy(cand.world_cur, w, sizeof(cand.world_cur));
+              cand.has_world = true;
+            }
+            std::memcpy(cand.wvp_cur, wvp, sizeof(cand.wvp_cur));
+            pending_rigid_candidates_.push_back(cand);
+          }
+        }
+      }
+    } else if (vs_uses_vp && dse->skinned_mv_pos_valid && obj_mv_has_pos_vb &&
+               obj_mv_pos_vb_transient && IsFiniteMatrix4x4(&vs_float_consts_[192]) &&
+               skinned_mv_vs_id_ != 0u && skinned_mv_fs_id_ != 0u && skinned_mv_layout_) {
+      double vp_cur[4][4]{};
+      CopyMat4(&vs_float_consts_[192], vp_cur);
+
+      auto& cur_vec = cur_object_mv_history_[bkey];
+      ObjectMvHistoryEntry hist{};
+      hist.kind = ObjectMvKind::kSkinned;
+      std::memcpy(hist.wvp, vp_cur, sizeof(hist.wvp));
+      hist.guest_vb_phys = obj_mv_pos_vb_phys;
+      hist.vb_word_off = obj_mv_pos_vb_word_off;
+      hist.vb_submission = open_submission_;
+      hist.vb_is_transient = true;
+      cur_vec.push_back(hist);
+      ObjectMvHistoryEntry& cur_entry = cur_vec.back();
+
+      if (auto it = prev_object_mv_history_.find(bkey); it != prev_object_mv_history_.end()) {
+        std::vector<ObjectMvHistoryEntry>& prev_vec = it->second;
+        ObjectMvHistoryEntry* matched = nullptr;
+        if (prev_vec.size() == 1u && !prev_vec[0].matched_this_frame &&
+            prev_vec[0].kind == ObjectMvKind::kSkinned) {
+          matched = &prev_vec[0];
+        } else {
+          ObjectMvHistoryEntry* same_vb = nullptr;
+          ObjectMvHistoryEntry* first_unmatched = nullptr;
+          for (ObjectMvHistoryEntry& pe : prev_vec) {
+            if (pe.matched_this_frame || pe.kind != ObjectMvKind::kSkinned) {
+              continue;
+            }
+            if (pe.alt_guest_vb_phys != 0u && pe.alt_guest_vb_phys == obj_mv_pos_vb_phys) {
+              matched = &pe;
+              break;
+            }
+            if (!same_vb && pe.guest_vb_phys == obj_mv_pos_vb_phys) {
+              same_vb = &pe;
+            }
+            if (!first_unmatched) {
+              first_unmatched = &pe;
+            }
+          }
+          if (!matched) {
+            matched = same_vb ? same_vb : first_unmatched;
+          }
+        }
+        if (matched) {
+          matched->matched_this_frame = true;
+          cur_entry.alt_guest_vb_phys = (matched->guest_vb_phys != obj_mv_pos_vb_phys)
+                                            ? matched->guest_vb_phys
+                                            : matched->alt_guest_vb_phys;
+          if (matched->vb_is_transient) {
+            if (pending_object_mv_draws_.size() < kMaxObjectMvDrawsPerFrame) {
+              PendingObjectMvDraw pd{};
+              pd.kind = ObjectMvKind::kSkinned;
+              populate_common(pd);
+              std::memcpy(pd.wvp_cur, vp_cur, sizeof(pd.wvp_cur));
+              std::memcpy(pd.wvp_prev, matched->wvp, sizeof(pd.wvp_prev));
+              pd.has_prev = true;
+              pd.cur_vb_word_off = obj_mv_pos_vb_word_off;
+              pd.prev_vb_word_off = matched->vb_word_off;
+              pd.prev_vb_submission = matched->vb_submission;
+              pd.stride_words = dse->skinned_mv_pos_stride_words;
+              pd.endian_swap = obj_mv_pos_vb_endian;
+              pd.base_vertex = vertex_base_index;
+              const uint32_t max_reg = regs[rex::graphics::XE_GPU_REG_VGT_MAX_VTX_INDX];
+              pd.clamp_max = max_reg ? max_reg : 0xFFFFFFu;
+              pd.clamp_min =
+                  std::min(regs[rex::graphics::XE_GPU_REG_VGT_MIN_VTX_INDX], pd.clamp_max);
+              for (int i = 0; i < 3; ++i) {
+                pd.ndc_scale[i] = system_constants.ndc_scale[i];
+                pd.ndc_offset[i] = system_constants.ndc_offset[i];
+              }
+              pending_object_mv_draws_.push_back(pd);
+            } else {
+              ++stats_.obj_mv_dropped;
+            }
+          }
+        }
+      }
+    }
+  }
 
   if (log_draw) {
     REXLOG_INFO(

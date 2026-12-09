@@ -662,10 +662,29 @@ Each milestone is independently buildable, runnable, and gated by concrete exit 
       layer on, NGX reports `VUID-vkDestroyImage-image-01000` / `VUID-vkDestroyBuffer-buffer-00922`
       on its own resources at process exit: `ReXApp::OnClosing` hard-exits without renderer
       teardown, and the NGX DLL frees its resources on unload while GPU work is in flight.
-  - **P2 — Per-draw object motion vectors:** Emit per-draw object motion vectors for
-    dynamic and skinned meshes (e.g., rider — CPU-skinned with ping-pong vertex
-    buffers — boarders, dynamic props) via a vertex-shader position-history path writing
-    screen-space velocities into the MV buffer so fast motion does not ghost.
+  - **P2 — Per-draw object motion vectors: Implemented (verification pending).**
+    Re-draws dynamic/skinned and custom-projected scene 3D draws into the existing
+    `R16G16_SFLOAT` `mv_image_` right after `camera_mv` and before `Upscaler::Execute`
+    (`RunObjectMotionVectorPassLocked`, `GpuTimer` region `object_mv` under `kUpscale`;
+    hard cap 128 draws/frame, zero work when scene split is off, temporal accumulation is
+    inactive, or `--ssx_native_object_mv=false`):
+    - *History & capture:* `TryDrawLocked` records only `z_write`-enabled scene 3D draws on
+      `last_scene_depth_rt_`, keyed by `(vs_hash, ib_phys, ib_count, ib_start, base_vertex)`
+      (static terrain filtered by world-matrix comparison plus Pass 2 nearest-centroid matching).
+    - *Path A (guest VS + host reprojection FS `kReprojObjMvFsData`):* Handles `kDiffProj`
+      distant terrain (`W180·V164·S(1/c0.x)·P160`, using read-only stencil equality + scene
+      depth compare when `stencilzpass == REPLACE` so `C4DAF5AD` depth-cleared sky peaks pass)
+      and moving `kRigid` meshes (`VK_COMPARE_OP_EQUAL`), reconstructing clip Z from
+      `gl_FragCoord.z` via `viewport.{minDepth,maxDepth}` (`depth_to_ndc`) to handle SSX's
+      reversed-Z viewport.
+    - *Path B (host VS `kSkinnedObjMvVsData` reading `vb_heap_` + host FS `kSkinnedObjMvFsData`):*
+      Handles CPU-skinned ping-pong meshes (rider, matching 1:1 / per ping-pong VB pair) using
+      `VkBuffer` storage offsets with submission-slot ring-lifetime guards, non-indexed draw
+      support, and polarity-aware `_OR_EQUAL` + small depth bias. Host SPIR-V modules register
+      via `PipelineCache::RegisterHostShaderModule` so they never persist into `shaders.bin`.
+    - *Telemetry & debug:* Periodic `NativeRenderer: upscaler=...` appends `obj_mv(draws=
+      skinned= reproj= dropped=)`, and init-only `--ssx_native_mv_debug=1|2` (`mv_debug.comp` /
+      `kMvDebugMaskFsData`) overlays Path A (cyan) / Path B (green) masks or an MV heatmap.
   - **P3 — Reactive/transparency masks & polish:** Generate reactive/transparency masks for
     post-tonemap LDR foliage and soft/full-res particles (or evaluate moving upscale
     pre-particles if beneficial).

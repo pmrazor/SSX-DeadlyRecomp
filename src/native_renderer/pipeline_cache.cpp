@@ -126,6 +126,7 @@ bool PipelineCache::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devic
 
   modules_by_id_.assign(1u, VK_NULL_HANDLE);
   module_hashes_by_id_.assign(1u, 0u);
+  module_is_host_.assign(1u, false);
   layouts_by_id_.assign(1u, VK_NULL_HANDLE);
   layout_keys_by_id_.assign(1u, 0u);
   next_layout_id_ = 1u;
@@ -278,6 +279,7 @@ void PipelineCache::Shutdown() {
   }
   modules_by_id_.clear();
   module_hashes_by_id_.clear();
+  module_is_host_.clear();
   shader_module_ids_.clear();
   module_ids_by_hash_.clear();
   for (auto& [k, l] : pipeline_layouts_) {
@@ -425,11 +427,45 @@ uint16_t PipelineCache::GetShaderModuleId(std::span<const uint32_t> spirv) {
   const uint16_t id = uint16_t(modules_by_id_.size());
   modules_by_id_.push_back(module);
   module_hashes_by_id_.push_back(spirv_hash);
+  module_is_host_.push_back(false);
   shader_module_ids_.emplace(spirv.data(), id);
   module_ids_by_hash_.emplace(spirv_hash, id);
   GuestCreationStats& gs = GuestCreation();
   gs.modules.fetch_add(1, std::memory_order_relaxed);
   gs.module_ns.fetch_add(PerfNowNs() - t0, std::memory_order_relaxed);
+  return id;
+}
+
+uint16_t PipelineCache::RegisterHostShaderModule(std::span<const uint32_t> spirv) {
+  if (spirv.empty() || !vulkan_device_) {
+    return 0u;
+  }
+  if (auto it = shader_module_ids_.find(spirv.data()); it != shader_module_ids_.end()) {
+    return it->second;
+  }
+  const uint64_t spirv_hash = SpirvHash(spirv);
+  if (auto it = module_ids_by_hash_.find(spirv_hash); it != module_ids_by_hash_.end()) {
+    shader_module_ids_.emplace(spirv.data(), it->second);
+    return it->second;
+  }
+  VkShaderModuleCreateInfo info{};
+  info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+  info.codeSize = spirv.size_bytes();
+  info.pCode = spirv.data();
+  VkShaderModule module = VK_NULL_HANDLE;
+  if (vulkan_device_->functions().vkCreateShaderModule(vulkan_device_->device(), &info, nullptr,
+                                                       &module) != VK_SUCCESS ||
+      module == VK_NULL_HANDLE) {
+    REXLOG_ERROR("PipelineCache: RegisterHostShaderModule failed ({} words)", spirv.size());
+    return 0u;
+  }
+  assert_true(modules_by_id_.size() < UINT16_MAX);
+  const uint16_t id = uint16_t(modules_by_id_.size());
+  modules_by_id_.push_back(module);
+  module_hashes_by_id_.push_back(spirv_hash);
+  module_is_host_.push_back(true);
+  shader_module_ids_.emplace(spirv.data(), id);
+  module_ids_by_hash_.emplace(spirv_hash, id);
   return id;
 }
 
@@ -550,34 +586,50 @@ VkPipeline PipelineCache::GetPipeline(const PipelineKey& key) {
   const uint16_t vs_id = uint16_t(key.w0 & 0xFFFFu);
   const uint16_t ps_id = uint16_t((key.w0 >> 16) & 0xFFFFu);
   const uint16_t layout_id = uint16_t((key.w0 >> 32) & 0xFFFFu);
-  const StablePipelineKey stable = MakeStableKey(key);
+  const bool is_host_pipeline =
+      (vs_id < module_is_host_.size() && module_is_host_[vs_id]) ||
+      (ps_id < module_is_host_.size() && module_is_host_[ps_id]);
 
   VkPipeline pipeline = VK_NULL_HANDLE;
-  {
-    std::lock_guard lock(prewarm_mutex_);
-    if (auto it = prewarmed_.find(stable); it != prewarmed_.end()) {
-      pipeline = it->second;
-      prewarmed_.erase(it);
-    }
-  }
-  if (pipeline != VK_NULL_HANDLE) {
-    GuestCreation().prewarm_pipeline_hits.fetch_add(1, std::memory_order_relaxed);
-  } else {
+  if (is_host_pipeline) {
     const VkShaderModule vs_mod =
         vs_id < modules_by_id_.size() ? modules_by_id_[vs_id] : VK_NULL_HANDLE;
     const VkShaderModule ps_mod =
         ps_id < modules_by_id_.size() ? modules_by_id_[ps_id] : VK_NULL_HANDLE;
     const VkPipelineLayout pipe_layout =
         layout_id < layouts_by_id_.size() ? layouts_by_id_[layout_id] : VK_NULL_HANDLE;
-    const uint64_t t0 = PerfNowNs();
     pipeline = CreatePipeline(vs_mod, ps_mod, pipe_layout, key);
-    GuestCreationStats& gs = GuestCreation();
-    gs.pipelines.fetch_add(1, std::memory_order_relaxed);
-    gs.pipeline_ns.fetch_add(PerfNowNs() - t0, std::memory_order_relaxed);
     if (pipeline == VK_NULL_HANDLE) {
       ++pipeline_failures_;
+    }
+  } else {
+    const StablePipelineKey stable = MakeStableKey(key);
+    {
+      std::lock_guard lock(prewarm_mutex_);
+      if (auto it = prewarmed_.find(stable); it != prewarmed_.end()) {
+        pipeline = it->second;
+        prewarmed_.erase(it);
+      }
+    }
+    if (pipeline != VK_NULL_HANDLE) {
+      GuestCreation().prewarm_pipeline_hits.fetch_add(1, std::memory_order_relaxed);
     } else {
-      ShaderStorage::Get().RecordPipeline(stable);
+      const VkShaderModule vs_mod =
+          vs_id < modules_by_id_.size() ? modules_by_id_[vs_id] : VK_NULL_HANDLE;
+      const VkShaderModule ps_mod =
+          ps_id < modules_by_id_.size() ? modules_by_id_[ps_id] : VK_NULL_HANDLE;
+      const VkPipelineLayout pipe_layout =
+          layout_id < layouts_by_id_.size() ? layouts_by_id_[layout_id] : VK_NULL_HANDLE;
+      const uint64_t t0 = PerfNowNs();
+      pipeline = CreatePipeline(vs_mod, ps_mod, pipe_layout, key);
+      GuestCreationStats& gs = GuestCreation();
+      gs.pipelines.fetch_add(1, std::memory_order_relaxed);
+      gs.pipeline_ns.fetch_add(PerfNowNs() - t0, std::memory_order_relaxed);
+      if (pipeline == VK_NULL_HANDLE) {
+        ++pipeline_failures_;
+      } else {
+        ShaderStorage::Get().RecordPipeline(stable);
+      }
     }
   }
   pipelines_.emplace(key, pipeline);

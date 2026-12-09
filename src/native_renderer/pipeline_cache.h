@@ -219,6 +219,10 @@ class PipelineCache {
   const PipelineLayoutEntry* GetPipelineLayout(uint32_t textures_vertex, uint32_t samplers_vertex,
                                                uint32_t textures_pixel, uint32_t samplers_pixel);
   uint16_t GetShaderModuleId(std::span<const uint32_t> spirv);
+  // Registers a host-authored SPIR-V module (not a guest shader). Bypassing
+  // CreateGuestShaderModule avoids guest relax rewrites and keeps any pipeline using
+  // this module out of ShaderStorage (shaders.bin) and guest creation counters.
+  uint16_t RegisterHostShaderModule(std::span<const uint32_t> spirv);
   VkShaderModule GetShaderModule(std::span<const uint32_t> spirv);
   VkPipeline GetPipeline(const PipelineKey& key);
   VkSampler GetSampler(SamplerKey key);
@@ -287,6 +291,7 @@ class PipelineCache {
   std::unordered_map<const uint32_t*, uint16_t> shader_module_ids_;
   std::vector<VkShaderModule> modules_by_id_;
   std::vector<uint64_t> module_hashes_by_id_;
+  std::vector<bool> module_is_host_;
   std::unordered_map<uint64_t, uint16_t> module_ids_by_hash_;
   std::vector<VkPipelineLayout> layouts_by_id_;
   std::vector<uint64_t> layout_keys_by_id_;

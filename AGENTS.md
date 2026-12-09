@@ -38,7 +38,7 @@
 | `src/native_renderer/texture_manager.{h,cpp}` | Native Vulkan texture manager (`TextureManager`: Xenos fetch decode, SDK `texture_load_*` compute untiling, image cache with physical-memory write-watch invalidation of CPU-written textures (`--ssx_native_texture_watch`, `--ssx_native_texture_stats`, `--ssx_native_texture_fetch_diag`), color and depth resolve copies (incl. EDRAM-alias 2:1 sample downsample blits) with failure breakdown, scene-color staging and upscale target prep for `--ssx_native_scene_scale`, `--ssx_native_texture_dump` PNG readback test, `--ssx_native_resolve_dump` resolve readback) |
 | `src/native_renderer/upscaler.{h,cpp}` | Backend-neutral scene-to-output upscaler interface (`Upscaler`, `UpscaleInputs`, `BilinearUpscaler`, `--ssx_native_upscaler`, `--ssx_native_dlss_preset`) used at the end-of-3D boundary when `--ssx_native_scene_scale` splits scene and post resolutions |
 | `src/native_renderer/dlss_upscaler.{h,cpp}` | Optional NVIDIA DLSS Super Resolution NGX Vulkan backend and pre-create Vulkan extension/feature hooks (`SSX_HAS_DLSS`, gated on `-DSSX_DLSS_SDK_DIR=<path>`) |
-| `src/native_renderer/motion_vector_shaders.h` | Precompiled SPIR-V compute shader (`kCameraMvCsData`) reconstructing S_in camera motion vectors (`R16G16_SFLOAT`) from scene depth and current/previous ViewProj |
+| `src/native_renderer/motion_vector_shaders.h` | Precompiled SPIR-V shaders for scene/object motion vectors and MV debug overlays (`kCameraMvCsData` camera MV compute, `kReprojObjMvFsData` Path A reprojection FS, `kSkinnedObjMvVsData`/`kSkinnedObjMvFsData` Path B skinned MV VS/FS reading `vb_heap_`, `kMvDebugMaskFsData` path-tint mask FS, `kMvDebugCsData` debug compute overlay) |
 | `src/native_renderer/shader_manager.{h,cpp}` | Guest VS/PS/VDecl registry, host XDK vfetch/interpolator patcher, `SpirvShaderTranslator` SPIR-V cache, `--ssx_native_shader_test` & `--ssx_native_vs_patch_test` |
 | `src/native_renderer/d3d_hooks.{h,cpp}` | Consolidated guest D3D9 hooks shared between `--ssx_renderer=native`, `--ssx_native_vs_patch_test`, and `--ssx_d3d_trace` |
 | `src/d3d_trace.h`, `src/d3d_trace.cpp` | Optional runtime D3D9 call trace (`--ssx_d3d_trace`, writes `ssx_d3d_trace.txt`) |
@@ -90,6 +90,8 @@ out/build/win-amd64-release/ssx.exe --game_data_root=<path to game> --gpu_plugin
   `1`..`3` = 3D scene scale when lower than output scale while post-FX, composite, and HUD/UI
   render at the output scale), `--ssx_native_upscaler=auto|bilinear|dlss` (default `auto`,
   init-only), `--ssx_native_dlss_preset=default|j|k|l|m` (default `default`, init-only),
+  `--ssx_native_object_mv` (default `true`, init-only; Path A reprojection + Path B ping-pong skinned object MVs for temporal upscalers),
+  `--ssx_native_mv_debug=0|1|2` (default `0`, init-only; `1` = Path A/B mask tint, `2` = MV heatmap),
   `--ssx_render_fps` (default 60,
   0 = uncapped), `--ssx_present_interval` (guest vblanks per flip),
   `--video_mode_refresh_rate` (240 → 120 fps), `--resolution_scale=2`,
@@ -384,6 +386,6 @@ Hand-fixed boundaries go to `ssx_functions.toml`. Re-run codegen afterwards.
   menus, 3D scenes and races, resolution presets, persistent shader/pipeline cache, and
   macOS via MoltenVK (~85-88 fps at 1x on an M1 Pro).
 - M5 (DLSS on Windows/NVIDIA) has P0 + P1 done: scene/post resolution split
-  (`--ssx_native_scene_scale`), DLSS NGX backend, Halton jitter and camera motion vectors.
-  Next is P2 (per-object motion vectors); the plan is in `docs/native-renderer.md`.
+  (`--ssx_native_scene_scale`), DLSS NGX backend, Halton jitter and camera motion vectors;
+  P2 (per-object motion vectors) is implemented (verification pending), design in `docs/native-renderer.md`.
 - The `xenos` path remains the default renderer.

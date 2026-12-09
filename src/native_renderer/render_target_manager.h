@@ -297,6 +297,7 @@ class RenderTargetManager {
   void TransitionToAttachment(RenderTarget& rt, VkCommandBuffer cmd);
   void TransitionToTransferSrc(RenderTarget& rt, VkCommandBuffer cmd);
   void TransitionToShaderRead(RenderTarget& rt, VkCommandBuffer cmd);
+  void TransitionToDepthStencilReadOnly(RenderTarget& rt, VkCommandBuffer cmd);
 
   size_t count() const { return targets_.size(); }
   uint64_t alias_transfers() const { return alias_transfers_; }

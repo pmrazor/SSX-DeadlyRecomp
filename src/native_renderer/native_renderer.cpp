@@ -42,6 +42,18 @@ REXCVAR_DEFINE_INT32(
     "IB/VB identity, RT/DS keys, per-frame camera VP, submission count, and scene depth "
     "integrity for M5 P2 object motion vector analysis (0 = off).")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(
+    ssx_native_object_mv, true, "SSX",
+    "Native renderer: emit per-object motion vectors for CPU-skinned meshes, moving rigid "
+    "objects, and alternate-projection terrain during --ssx_native_scene_scale temporal "
+    "upscaling.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(
+    ssx_native_mv_debug, 0, "SSX",
+    "Native renderer diagnostic: overlay motion vectors on the upscaled scene output "
+    "(0 = off, 1 = tint per-object MV pixels: blue = Path A reprojection, green = Path B "
+    "skinned, 2 = MV magnitude/direction heatmap).")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(ssx_native_predication_diag, false, "SSX",
                     "Native renderer: log SetPredication r4 and caller LR once per distinct "
                     "(r4, LR) pair (R8), and always include per-value counts in the shutdown "
@@ -366,6 +378,16 @@ bool NativeRenderer::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devi
   prev_scene_extent_ = {0u, 0u};
   had_scene_last_frame_ = false;
   ran_upscale_this_frame_ = false;
+  object_mv_enabled_ = false;
+  mv_debug_mode_ = 0;
+  logged_obj_mv_first_a_ = false;
+  logged_obj_mv_first_b_ = false;
+  has_prev_diff_proj_vsp_ = false;
+  has_cur_diff_proj_vsp_ = false;
+  prev_object_mv_history_.clear();
+  cur_object_mv_history_.clear();
+  pending_object_mv_draws_.clear();
+  pending_rigid_candidates_.clear();
 
   if (requested_scene_scale == 0u || requested_scene_scale >= render_scale_) {
     scene_scale_ = render_scale_;
@@ -410,8 +432,12 @@ bool NativeRenderer::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devi
     // Per DLSS Programming Guide §3.5: lodBias = log2(RenderRes / DisplayRes) - 1.0 (in 1/8 steps).
     const double lod_bias = std::log2(double(scene_scale_) / double(render_scale_)) - 1.0;
     scene_mip_lod_bias_q8_ = uint32_t(std::clamp(std::lround(-lod_bias * 8.0), 0l, 63l));
+    object_mv_enabled_ = REXCVAR_GET(ssx_native_object_mv);
+    mv_debug_mode_ = std::clamp(REXCVAR_GET(ssx_native_mv_debug), 0, 2);
     if (!CreateCameraMvResourcesLocked()) {
       REXLOG_WARN("NativeRenderer: camera MV compute init failed; temporal upscaler will run without MVs");
+      object_mv_enabled_ = false;
+      mv_debug_mode_ = 0;
     }
   }
   UpdateFrameJitterLocked();
@@ -722,6 +748,76 @@ bool NativeRenderer::CreateCameraMvResourcesLocked() {
     REXLOG_ERROR("NativeRenderer: Failed to create camera MV depth sampler");
     return false;
   }
+  if (object_mv_enabled_ && pipeline_cache_) {
+    reproj_mv_fs_id_ = pipeline_cache_->RegisterHostShaderModule(kReprojObjMvFsData);
+    if (reproj_mv_fs_id_ == 0u) {
+      REXLOG_WARN("NativeRenderer: object MV reprojection FS init failed; disabling object MVs");
+      object_mv_enabled_ = false;
+    } else if (pipeline_cache_->shared_memory_binding_count() == 1u) {
+      skinned_mv_vs_id_ = pipeline_cache_->RegisterHostShaderModule(kSkinnedObjMvVsData);
+      skinned_mv_fs_id_ = pipeline_cache_->RegisterHostShaderModule(kSkinnedObjMvFsData);
+      skinned_mv_layout_ = pipeline_cache_->GetPipelineLayout(0u, 0u, 0u, 0u);
+      if (skinned_mv_vs_id_ == 0u || skinned_mv_fs_id_ == 0u || !skinned_mv_layout_) {
+        REXLOG_WARN("NativeRenderer: skinned object MV shader init failed; Path B disabled");
+        skinned_mv_vs_id_ = 0u;
+        skinned_mv_fs_id_ = 0u;
+        skinned_mv_layout_ = nullptr;
+      }
+    } else {
+      REXLOG_WARN(
+          "NativeRenderer: shared_memory_binding_count={} != 1; Path B skinned object MVs disabled",
+          pipeline_cache_->shared_memory_binding_count());
+    }
+  }
+  if (mv_debug_mode_ != 0) {
+    if (mv_debug_mode_ == 1 && pipeline_cache_) {
+      mv_debug_mask_fs_id_ = pipeline_cache_->RegisterHostShaderModule(kMvDebugMaskFsData);
+    }
+    std::array<VkDescriptorSetLayoutBinding, 3> dbg_bindings{};
+    dbg_bindings[0].binding = 0;
+    dbg_bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    dbg_bindings[0].descriptorCount = 1;
+    dbg_bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    dbg_bindings[1].binding = 1;
+    dbg_bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    dbg_bindings[1].descriptorCount = 1;
+    dbg_bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    dbg_bindings[2].binding = 2;
+    dbg_bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    dbg_bindings[2].descriptorCount = 1;
+    dbg_bindings[2].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo dbg_set_info{};
+    dbg_set_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dbg_set_info.bindingCount = uint32_t(dbg_bindings.size());
+    dbg_set_info.pBindings = dbg_bindings.data();
+    if (dfn.vkCreateDescriptorSetLayout(device, &dbg_set_info, nullptr, &mv_debug_set_layout_) !=
+        VK_SUCCESS) {
+      REXLOG_WARN("NativeRenderer: Failed to create MV debug descriptor set layout");
+      mv_debug_mode_ = 0;
+    } else {
+      VkPushConstantRange dbg_push{};
+      dbg_push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+      dbg_push.size = sizeof(MvDebugPushConstants);
+      VkPipelineLayoutCreateInfo dbg_layout_info{};
+      dbg_layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+      dbg_layout_info.setLayoutCount = 1;
+      dbg_layout_info.pSetLayouts = &mv_debug_set_layout_;
+      dbg_layout_info.pushConstantRangeCount = 1;
+      dbg_layout_info.pPushConstantRanges = &dbg_push;
+      if (dfn.vkCreatePipelineLayout(device, &dbg_layout_info, nullptr,
+                                     &mv_debug_pipeline_layout_) != VK_SUCCESS) {
+        REXLOG_WARN("NativeRenderer: Failed to create MV debug pipeline layout");
+        mv_debug_mode_ = 0;
+      } else {
+        mv_debug_pipeline_ = rex::ui::vulkan::util::CreateComputePipeline(
+            vulkan_device_, mv_debug_pipeline_layout_, kMvDebugCsData, sizeof(kMvDebugCsData));
+        if (mv_debug_pipeline_ == VK_NULL_HANDLE) {
+          REXLOG_WARN("NativeRenderer: Failed to create MV debug compute pipeline");
+          mv_debug_mode_ = 0;
+        }
+      }
+    }
+  }
   return true;
 }
 
@@ -761,7 +857,8 @@ bool NativeRenderer::EnsureCameraMvImageLocked(VkExtent2D extent) {
   info.arrayLayers = 1;
   info.samples = VK_SAMPLE_COUNT_1_BIT;
   info.tiling = VK_IMAGE_TILING_OPTIMAL;
-  info.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+  info.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
   info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   if (!rex::ui::vulkan::util::CreateDedicatedAllocationImage(
           vulkan_device_, info, rex::ui::vulkan::util::MemoryPurpose::kDeviceLocal, mv_image_,
@@ -786,6 +883,70 @@ bool NativeRenderer::EnsureCameraMvImageLocked(VkExtent2D extent) {
   }
   mv_extent_ = extent;
   mv_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+  return true;
+}
+
+void NativeRenderer::DestroyMvDebugMaskImageLocked() {
+  if (!vulkan_device_) {
+    return;
+  }
+  const auto& dfn = vulkan_device_->functions();
+  const VkDevice device = vulkan_device_->device();
+  rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyImageView, device, mv_debug_mask_view_);
+  rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyImage, device, mv_debug_mask_image_);
+  rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device, mv_debug_mask_memory_);
+  mv_debug_mask_extent_ = {0u, 0u};
+  mv_debug_mask_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+}
+
+bool NativeRenderer::EnsureMvDebugMaskImageLocked(VkExtent2D extent) {
+  if (!vulkan_device_ || extent.width == 0 || extent.height == 0) {
+    return false;
+  }
+  if (mv_debug_mask_image_ != VK_NULL_HANDLE && mv_debug_mask_extent_.width == extent.width &&
+      mv_debug_mask_extent_.height == extent.height) {
+    return true;
+  }
+  if (mv_debug_mask_image_ != VK_NULL_HANDLE) {
+    if (submission_tracker_) {
+      submission_tracker_->AwaitAllSubmissionsCompletion();
+    }
+    DestroyMvDebugMaskImageLocked();
+  }
+  VkImageCreateInfo info{};
+  info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+  info.imageType = VK_IMAGE_TYPE_2D;
+  info.format = VK_FORMAT_R8_UNORM;
+  info.extent = {extent.width, extent.height, 1u};
+  info.mipLevels = 1;
+  info.arrayLayers = 1;
+  info.samples = VK_SAMPLE_COUNT_1_BIT;
+  info.tiling = VK_IMAGE_TILING_OPTIMAL;
+  info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+  info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  if (!rex::ui::vulkan::util::CreateDedicatedAllocationImage(
+          vulkan_device_, info, rex::ui::vulkan::util::MemoryPurpose::kDeviceLocal,
+          mv_debug_mask_image_, mv_debug_mask_memory_)) {
+    REXLOG_ERROR("NativeRenderer: Failed to allocate MV debug mask image ({}x{})", extent.width,
+                 extent.height);
+    DestroyMvDebugMaskImageLocked();
+    return false;
+  }
+  VkImageViewCreateInfo view_info{};
+  view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+  view_info.image = mv_debug_mask_image_;
+  view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+  view_info.format = VK_FORMAT_R8_UNORM;
+  view_info.subresourceRange =
+      rex::ui::vulkan::util::InitializeSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT);
+  if (vulkan_device_->functions().vkCreateImageView(vulkan_device_->device(), &view_info, nullptr,
+                                                    &mv_debug_mask_view_) != VK_SUCCESS) {
+    REXLOG_ERROR("NativeRenderer: Failed to create MV debug mask image view");
+    DestroyMvDebugMaskImageLocked();
+    return false;
+  }
+  mv_debug_mask_extent_ = extent;
+  mv_debug_mask_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
   return true;
 }
 
@@ -914,6 +1075,27 @@ void NativeRenderer::Shutdown() {
   rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyDescriptorSetLayout, device,
                                               present_set_layout_);
   DestroyCameraMvImageLocked();
+  DestroyMvDebugMaskImageLocked();
+  rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device, mv_debug_pipeline_);
+  rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout, device,
+                                              mv_debug_pipeline_layout_);
+  rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyDescriptorSetLayout, device,
+                                              mv_debug_set_layout_);
+  prev_object_mv_history_.clear();
+  cur_object_mv_history_.clear();
+  pending_object_mv_draws_.clear();
+  pending_rigid_candidates_.clear();
+  reproj_mv_fs_id_ = 0;
+  skinned_mv_vs_id_ = 0;
+  skinned_mv_fs_id_ = 0;
+  mv_debug_mask_fs_id_ = 0;
+  skinned_mv_layout_ = nullptr;
+  object_mv_enabled_ = false;
+  mv_debug_mode_ = 0;
+  logged_obj_mv_first_a_ = false;
+  logged_obj_mv_first_b_ = false;
+  has_prev_diff_proj_vsp_ = false;
+  has_cur_diff_proj_vsp_ = false;
   rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroySampler, device, mv_sampler_);
   rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device, mv_pipeline_);
   rex::ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout, device,
@@ -2203,6 +2385,25 @@ void NativeRenderer::Swap(uint8_t* base, uint32_t dev, uint32_t frontbuffer) {
   } else {
     ++jitter_frame_index_;
   }
+  if (object_mv_enabled_) {
+    if (!ran_upscale_this_frame_ || !has_prev_scene_vp_) {
+      prev_object_mv_history_.clear();
+      has_prev_diff_proj_vsp_ = false;
+    } else {
+      prev_object_mv_history_ = std::move(cur_object_mv_history_);
+      if (has_cur_diff_proj_vsp_) {
+        std::memcpy(prev_diff_proj_vsp_, cur_diff_proj_vsp_, sizeof(prev_diff_proj_vsp_));
+        prev_diff_proj_scale_ = cur_diff_proj_scale_;
+        has_prev_diff_proj_vsp_ = true;
+      } else {
+        has_prev_diff_proj_vsp_ = false;
+      }
+    }
+    cur_object_mv_history_.clear();
+    pending_object_mv_draws_.clear();
+    pending_rigid_candidates_.clear();
+    has_cur_diff_proj_vsp_ = false;
+  }
   ran_upscale_this_frame_ = false;
   has_frame_scene_vp_ = false;
   has_frame_scene_vp_fallback_ = false;
@@ -2253,10 +2454,11 @@ void NativeRenderer::Swap(uint8_t* base, uint32_t dev, uint32_t frontbuffer) {
     if (scene_split_active_) {
       REXLOG_INFO(
           "NativeRenderer: upscaler={} upscales={} upscale_failures={} resets={} (no_vp={} "
-          "no_history={} cut={}) jittered_draws={}",
+          "no_history={} cut={}) jittered_draws={} obj_mv(draws={} skinned={} reproj={} dropped={})",
           upscaler_ ? upscaler_->Name() : "none", stats_.upscales, stats_.upscale_failures,
           stats_.upscale_resets, stats_.upscale_resets_no_vp, stats_.upscale_resets_no_history,
-          stats_.upscale_resets_cut, stats_.jittered_draws);
+          stats_.upscale_resets_cut, stats_.jittered_draws, stats_.obj_mv_draws,
+          stats_.obj_mv_skinned, stats_.obj_mv_reproj, stats_.obj_mv_dropped);
     }
   }
 }
@@ -2479,10 +2681,11 @@ void NativeRenderer::LogSummary() const {
     if (scene_split_active_) {
       REXLOG_INFO(
           "  scene/post split: {}x -> {}x ({}) upscales={} upscale_failures={} resets={} "
-          "mip_lod_bias={:.3f}",
+          "mip_lod_bias={:.3f} obj_mv(draws={} skinned={} reproj={} dropped={})",
           scene_scale_, render_scale_, upscaler_ ? upscaler_->Name() : "none", stats_.upscales,
           stats_.upscale_failures, stats_.upscale_resets,
-          -float(scene_mip_lod_bias_q8_) * 0.125f);
+          -float(scene_mip_lod_bias_q8_) * 0.125f, stats_.obj_mv_draws, stats_.obj_mv_skinned,
+          stats_.obj_mv_reproj, stats_.obj_mv_dropped);
     }
     for (size_t i = 0; i < stats_.prim_counts.size(); ++i) {
       if (stats_.prim_counts[i]) {

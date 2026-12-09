@@ -247,6 +247,13 @@ void StageAndAccessForLayout(VkImageLayout layout, bool is_depth, VkPipelineStag
       stage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
       access = VK_ACCESS_SHADER_READ_BIT;
       break;
+    case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+      stage = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+              VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+      access = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+      break;
     default:
       stage = is_depth
                   ? (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
@@ -1688,6 +1695,10 @@ void RenderTargetManager::TransitionToTransferSrc(RenderTarget& rt, VkCommandBuf
 
 void RenderTargetManager::TransitionToShaderRead(RenderTarget& rt, VkCommandBuffer cmd) {
   TransitionLayout(rt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, cmd);
+}
+
+void RenderTargetManager::TransitionToDepthStencilReadOnly(RenderTarget& rt, VkCommandBuffer cmd) {
+  TransitionLayout(rt, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, cmd);
 }
 
 void RenderTargetManager::LogSummary() const {
