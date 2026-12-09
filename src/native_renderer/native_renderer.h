@@ -414,6 +414,34 @@ class NativeRenderer {
   bool has_scene_depth_ = false;
   TextureKey last_scene_depth_key_{};
   RenderTarget* last_scene_depth_rt_ = nullptr;
+  // Per-frame depth viewport mapping captured from scene depth-writing draws on
+  // last_scene_depth_rt_ (used by camera-MV depth_to_ndc and DLSS DepthInverted).
+  bool has_scene_depth_vp_ = false;
+  float scene_depth_vp_min_ = 0.0f;
+  float scene_depth_vp_max_ = 1.0f;
+  float scene_depth_ndc_scale_z_ = 1.0f;
+  float scene_depth_ndc_offset_z_ = 0.0f;
+  uint32_t scene_depth_zfunc_ = 7u;  // VK_COMPARE_OP_ALWAYS
+  uint32_t scene_depth_cam_draws_ = 0;
+  uint32_t scene_depth_all_draws_ = 0;
+  uint32_t scene_depth_vp_mismatch_ = 0;
+  bool last_scene_depth_inverted_ = false;
+  struct SceneDepthMapSig {
+    uint8_t depth_src = 0;  // 0=none, 1=resolved_tex, 2=depth_rt
+    bool valid = false;
+    bool has_vp = false;
+    bool depth_inverted = false;
+    int32_t z_min_milli = 0;
+    int32_t z_max_milli = 1000;
+    int32_t ndc_scale_milli = 1000;
+    int32_t ndc_offset_milli = 0;
+    uint32_t zfunc = 7u;
+    bool operator==(const SceneDepthMapSig&) const = default;
+  };
+  bool has_logged_scene_depth_map_ = false;
+  SceneDepthMapSig last_logged_scene_depth_map_{};
+  uint32_t scene_depth_map_log_count_ = 0;
+  uint32_t scene_depth_vp_mismatch_log_count_ = 0;
 
   // M5 P1 temporal upscaling inputs (Halton jitter, scene mip LOD bias, camera MVs + cuts).
   uint32_t jitter_phase_count_ = 8;

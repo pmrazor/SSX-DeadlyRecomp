@@ -446,6 +446,20 @@ bool NativeRenderer::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devi
   has_pending_scene_color_ = false;
   has_scene_depth_ = false;
   last_scene_depth_rt_ = nullptr;
+  has_scene_depth_vp_ = false;
+  scene_depth_vp_min_ = 0.0f;
+  scene_depth_vp_max_ = 1.0f;
+  scene_depth_ndc_scale_z_ = 1.0f;
+  scene_depth_ndc_offset_z_ = 0.0f;
+  scene_depth_zfunc_ = uint32_t(VK_COMPARE_OP_ALWAYS);
+  scene_depth_cam_draws_ = 0;
+  scene_depth_all_draws_ = 0;
+  scene_depth_vp_mismatch_ = 0;
+  last_scene_depth_inverted_ = false;
+  has_logged_scene_depth_map_ = false;
+  last_logged_scene_depth_map_ = {};
+  scene_depth_map_log_count_ = 0;
+  scene_depth_vp_mismatch_log_count_ = 0;
 
   initialized_ = true;
   ShaderManager::Get().Initialize(vulkan_device_, render_scale_, render_scale_);
@@ -2379,6 +2393,15 @@ void NativeRenderer::Swap(uint8_t* base, uint32_t dev, uint32_t frontbuffer) {
   pending_scene_color_base_ = 0;
   has_scene_depth_ = false;
   last_scene_depth_rt_ = nullptr;
+  has_scene_depth_vp_ = false;
+  scene_depth_vp_min_ = 0.0f;
+  scene_depth_vp_max_ = 1.0f;
+  scene_depth_ndc_scale_z_ = 1.0f;
+  scene_depth_ndc_offset_z_ = 0.0f;
+  scene_depth_zfunc_ = uint32_t(VK_COMPARE_OP_ALWAYS);
+  scene_depth_cam_draws_ = 0;
+  scene_depth_all_draws_ = 0;
+  scene_depth_vp_mismatch_ = 0;
   if (!ran_upscale_this_frame_) {
     had_scene_last_frame_ = false;
     has_prev_scene_vp_ = false;

@@ -45,14 +45,14 @@ hooked and rendered directly with Vulkan. The goal is much better performance
 | M2 3D scenes in menus | Done |
 | M3 races (post-processing, resolves, snow-trail volume) | Done (a full race runs natively; output is ~1-3/255 brighter than xenos) |
 | M4 performance, resolution scaling and macOS validation | Done (races ~160-200 fps at 1x on an RTX 4070, 2160p ~69 fps; M1 Pro ~85-88 fps at 1x; resolution presets, full-res 3D scene, shader/pipeline cache) |
-| M5 DLSS (Windows/NVIDIA: scene/post resolution split, DLSS Super Resolution, jitter, camera motion vectors) | P0 + P1 done (scene/post split, DLSS backend, Halton jitter, camera motion vectors; 2160p with `--ssx_native_scene_scale=2` and DLSS ~70 fps on an RTX 4070). P2 per-object MVs / P3 polish planned |
+| M5 DLSS (Windows/NVIDIA: scene/post resolution split, DLSS Super Resolution, jitter, camera and per-object motion vectors) | P0–P2 done (scene/post split, DLSS backend with reversed-Z depth support, Halton jitter, camera MVs, Path A/B per-object MVs; 2160p `--ssx_native_scene_scale=2` DLSS Quality ~73 fps, `scene_scale=1` Ultra Perf ~111 fps, 1440p `scene_scale=1` Perf ~146 fps on RTX 4070). P3 reactive/transparency masks planned |
 
 Native mode renders the whole game on Windows (races at ~160-200 fps uncapped at 1x on an
 RTX 4070, ~69 fps at 2160p) and runs natively on macOS Apple Silicon (M1 Pro ~85-88 fps at
 1x), with `--ssx_resolution=720p|1080p|1440p|2160p` presets and a full-res 3D scene.
-M0-M4 are done; M5 (DLSS) has P0 + P1 done (scene/post resolution split, DLSS, jitter,
-camera motion vectors) with per-object motion vectors (P2) next. The
-`xenos` path remains the default.
+M0-M4 are done; M5 (DLSS) has P0-P2 done (scene/post resolution split, DLSS, jitter,
+camera motion vectors, per-object motion vectors) with P3 (reactive/transparency masks)
+next. The `xenos` path remains the default.
 
 Why it is feasible: the game uses a clean, statically linked `d3d9` layer, and
 runtime traces (`--ssx_d3d_trace`) showed no command buffers or memexport.
@@ -350,8 +350,8 @@ SSX(2012, Xbox 360)를 rexglue-sdk로 정적 리컴파일한 Windows 네이티�
    성능/해상도/macOS 검증)를 완료했고, 해상도 프리셋
    (`--ssx_resolution=720p|1080p|1440p|2160p`)과 전체 해상도 3D 장면,
    셰이더/파이프라인 캐시를 지원합니다. macOS(Apple Silicon)에서도 네이티브로
-   동작하며 M1 Pro 1x 레이스에서 약 85~88fps입니다. M5(DLSS)는 P0+P1(장면/후처리
-   해상도 분리, DLSS, 지터, 카메라 모션 벡터)을 마쳤고 다음은 P2(객체별 모션 벡터)입니다.
+   동작하며 M1 Pro 1x 레이스에서 약 85~88fps입니다. M5(DLSS)는 P0~P2(장면/후처리
+   해상도 분리, DLSS, 지터, 카메라/객체별 모션 벡터)를 마쳤고 다음은 P3(반응형/투명도 마스크 및 마무리)입니다.
    기본값은 xenos 경로입니다.
 
 - `play_1x_120fps.bat`: 기본 해상도, 120fps 안정

@@ -35,6 +35,8 @@ struct UpscaleInputs {
   VkImageView depth_in_view = VK_NULL_HANDLE;
   VkFormat depth_in_format = VK_FORMAT_UNDEFINED;
   VkImageLayout depth_in_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+  // True when stored depth is reversed-Z (near = 1, far = 0; sets DLSS DepthInverted).
+  bool depth_inverted = false;
 
   // Output-scale destination texture (S_out). Caller passes its current layout;
   // Execute() guarantees it ends in VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL

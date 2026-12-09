@@ -987,11 +987,58 @@ bool NativeRenderer::RunEndOfSceneUpscaleLocked(VkCommandBuffer cmd) {
     diag_depth_src = "depth_rt";
   }
 
+  float depth_to_ndc[2] = {1.0f, 0.0f};
+  bool depth_inverted = last_scene_depth_inverted_;
+  if (has_scene_depth_vp_) {
+    const float z_span = scene_depth_vp_max_ - scene_depth_vp_min_;
+    const float a = z_span * scene_depth_ndc_scale_z_;
+    const float b = scene_depth_vp_min_ + z_span * scene_depth_ndc_offset_z_;
+    if (std::fabs(a) > 1e-6f) {
+      depth_to_ndc[0] = 1.0f / a;
+      depth_to_ndc[1] = -b / a;
+    }
+    const bool zfunc_greater =
+        (scene_depth_zfunc_ == uint32_t(VK_COMPARE_OP_GREATER) ||
+         scene_depth_zfunc_ == uint32_t(VK_COMPARE_OP_GREATER_OR_EQUAL));
+    depth_inverted = (a < -1e-6f) || zfunc_greater;
+    last_scene_depth_inverted_ = depth_inverted;
+  }
+  inputs.depth_inverted = depth_inverted;
+
   const bool gpu_timing = GpuTiming().enabled();
   const auto& dfn = vulkan_device_->functions();
 
   auto log_objmv_frame = [&](const char* vp_src, const double (*cur_vp)[4], bool has_cur_vp,
                              bool reset) {
+    const uint8_t depth_src_id = (inputs.depth_in == VK_NULL_HANDLE)
+                                     ? 0u
+                                     : (std::strcmp(diag_depth_src, "resolved_tex") == 0 ? 1u : 2u);
+    SceneDepthMapSig sig{};
+    sig.depth_src = depth_src_id;
+    sig.valid = has_scene_depth_vp_;
+    sig.has_vp = has_cur_vp;
+    sig.depth_inverted = depth_inverted;
+    sig.z_min_milli = int32_t(std::lround(scene_depth_vp_min_ * 1000.0f));
+    sig.z_max_milli = int32_t(std::lround(scene_depth_vp_max_ * 1000.0f));
+    sig.ndc_scale_milli = int32_t(std::lround(scene_depth_ndc_scale_z_ * 1000.0f));
+    sig.ndc_offset_milli = int32_t(std::lround(scene_depth_ndc_offset_z_ * 1000.0f));
+    sig.zfunc = scene_depth_zfunc_;
+    if ((!has_logged_scene_depth_map_ || !(sig == last_logged_scene_depth_map_)) &&
+        scene_depth_map_log_count_ < 24u) {
+      has_logged_scene_depth_map_ = true;
+      last_logged_scene_depth_map_ = sig;
+      ++scene_depth_map_log_count_;
+      REXLOG_INFO(
+          "NativeRenderer scene_depth_map f={} depth_src={} valid={} has_vp={} "
+          "vp_z=[{:.4f},{:.4f}] ndc_z=[{:.4f},{:.4f}] zfunc={} depth_to_ndc=[{:.4f},{:.4f}] "
+          "depth_inv={} cam_draws={} all_draws={} vp_mismatch={}",
+          frame_index_, diag_depth_src, has_scene_depth_vp_ ? 1u : 0u, has_cur_vp ? 1u : 0u,
+          scene_depth_vp_min_, scene_depth_vp_max_, scene_depth_ndc_scale_z_,
+          scene_depth_ndc_offset_z_, scene_depth_zfunc_, depth_to_ndc[0], depth_to_ndc[1],
+          depth_inverted ? 1u : 0u, scene_depth_cam_draws_, scene_depth_all_draws_,
+          scene_depth_vp_mismatch_);
+    }
+
     if (!ShouldLogObjectMvDiagLocked()) {
       return;
     }
@@ -1030,7 +1077,8 @@ bool NativeRenderer::RunEndOfSceneUpscaleLocked(VkCommandBuffer cmd) {
         "jit={:.6f},{:.6f} in={}x{} out={}x{} cam_vp={} depth_src={} depth_fmt={} "
         "depth_layout={} depth_rt={} depth_rt_count={} wseq_last3d={} wseq_resolve={} "
         "wseq_upscale={} needs_sync={} last3d_draw={} last_write_draw={} resolve_draw={} "
-        "post_events=[{}]",
+        "post_events=[{}] depth_vp=[{:.4f},{:.4f}] ndc_z=[{:.4f},{:.4f}] "
+        "depth_to_ndc=[{:.4f},{:.4f}] depth_inv={} zfunc={} cam_d={} all_d={} vp_mis={}",
         frame_index_, diag_scene_3d_draws_, diag_scene_all_draws_, frame_draws_,
         diag_scene_start_submissions_, stats_.submissions,
         stats_.submissions - diag_scene_start_submissions_, diag_scene_start_slot_, current_slot_,
@@ -1040,7 +1088,11 @@ bool NativeRenderer::RunEndOfSceneUpscaleLocked(VkCommandBuffer cmd) {
         uint32_t(inputs.depth_in_format), uint32_t(inputs.depth_in_layout), depth_rt_str,
         diag_scene_depth_rts_.size(), diag_scene_depth_last_write_seq_,
         diag_scene_depth_resolve_seq_, wseq_upscale, needs_sync, diag_scene_depth_last_3d_draw_,
-        diag_scene_depth_last_write_draw_, diag_scene_depth_resolve_draw_, post_ev_str);
+        diag_scene_depth_last_write_draw_, diag_scene_depth_resolve_draw_, post_ev_str,
+        scene_depth_vp_min_, scene_depth_vp_max_, scene_depth_ndc_scale_z_,
+        scene_depth_ndc_offset_z_, depth_to_ndc[0], depth_to_ndc[1], depth_inverted ? 1u : 0u,
+        scene_depth_zfunc_, scene_depth_cam_draws_, scene_depth_all_draws_,
+        scene_depth_vp_mismatch_);
   };
 
   if (upscaler_->WantsTemporalInputs()) {
@@ -1166,6 +1218,8 @@ bool NativeRenderer::RunEndOfSceneUpscaleLocked(VkCommandBuffer cmd) {
         pc.jitter_px[1] = -frame_jitter_y_;
         pc.u_extent[0] = inputs.input_extent.width;
         pc.u_extent[1] = inputs.input_extent.height;
+        pc.depth_to_ndc[0] = depth_to_ndc[0];
+        pc.depth_to_ndc[1] = depth_to_ndc[1];
 
         if (gpu_timing) {
           GpuTiming().Begin(cmd, GpuCategory::kUpscale, "camera_mv");
@@ -3010,7 +3064,53 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
       depth_rt->samples == VK_SAMPLE_COUNT_1_BIT && depth_rt->guest_width >= 1120u &&
       depth_rt->guest_height >= 584u && depth_rt->scale_x == scene_scale_ &&
       depth_rt->scale_y == scene_scale_) {
-    last_scene_depth_rt_ = depth_rt;
+    if (last_scene_depth_rt_ != depth_rt) {
+      last_scene_depth_rt_ = depth_rt;
+      has_scene_depth_vp_ = false;
+      scene_depth_cam_draws_ = 0;
+      scene_depth_all_draws_ = 0;
+      scene_depth_vp_mismatch_ = 0;
+    }
+    ++scene_depth_all_draws_;
+    const bool depth_tested =
+        normalized_depth.z_enable &&
+        depth_compare != uint32_t(VK_COMPARE_OP_ALWAYS) &&
+        depth_compare != uint32_t(VK_COMPARE_OP_NEVER);
+    const bool is_cam_depth_draw = clip_enabled && vs_uses_camera && depth_tested;
+    if (is_cam_depth_draw) {
+      if (!has_scene_depth_vp_ || scene_depth_cam_draws_ == 0u) {
+        scene_depth_vp_min_ = viewport_info.z_min;
+        scene_depth_vp_max_ = viewport_info.z_max;
+        scene_depth_ndc_scale_z_ = viewport_info.ndc_scale[2];
+        scene_depth_ndc_offset_z_ = viewport_info.ndc_offset[2];
+        scene_depth_zfunc_ = depth_compare;
+        has_scene_depth_vp_ = true;
+      } else if (std::fabs(viewport_info.z_min - scene_depth_vp_min_) > 1e-4f ||
+                 std::fabs(viewport_info.z_max - scene_depth_vp_max_) > 1e-4f ||
+                 std::fabs(viewport_info.ndc_scale[2] - scene_depth_ndc_scale_z_) > 1e-4f ||
+                 std::fabs(viewport_info.ndc_offset[2] - scene_depth_ndc_offset_z_) > 1e-4f) {
+        ++scene_depth_vp_mismatch_;
+        if (scene_depth_vp_mismatch_log_count_ < 4u) {
+          ++scene_depth_vp_mismatch_log_count_;
+          REXLOG_WARN(
+              "NativeRenderer scene_depth_vp mismatch f={} d={} vs={:016X} zfunc={} "
+              "vp_z=[{:.4f},{:.4f}] ndc_z=[{:.4f},{:.4f}] (first=[{:.4f},{:.4f}] "
+              "[{:.4f},{:.4f}])",
+              frame_index_, frame_draws_, vs.ucode_hash, depth_compare, viewport_info.z_min,
+              viewport_info.z_max, viewport_info.ndc_scale[2], viewport_info.ndc_offset[2],
+              scene_depth_vp_min_, scene_depth_vp_max_, scene_depth_ndc_scale_z_,
+              scene_depth_ndc_offset_z_);
+        }
+      }
+      ++scene_depth_cam_draws_;
+    } else if (!has_scene_depth_vp_ && clip_enabled && depth_tested) {
+      scene_depth_vp_min_ = viewport_info.z_min;
+      scene_depth_vp_max_ = viewport_info.z_max;
+      scene_depth_ndc_scale_z_ = viewport_info.ndc_scale[2];
+      scene_depth_ndc_offset_z_ = viewport_info.ndc_offset[2];
+      scene_depth_zfunc_ = depth_compare;
+      has_scene_depth_vp_ = true;
+    }
   }
   if (log_obj_mv && frame_phase_ == FramePhase::kScene) {
     if (depth_rt && (depth_written || stencil_written)) {

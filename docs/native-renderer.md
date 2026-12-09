@@ -614,7 +614,7 @@ Each milestone is independently buildable, runnable, and gated by concrete exit 
     identical to today). Isolate the upscale at the end-of-3D boundary behind a
     backend-neutral `Upscaler` interface (`src/native_renderer/upscaler.{h,cpp}`, with
     `BilinearUpscaler` as the P0 placeholder).
-  - **P1 — DLSS backend, sub-pixel jitter & camera motion vectors [Implemented]:**
+  - **P1 — DLSS backend, sub-pixel jitter & camera motion vectors [Done]:**
     - **SDK hook (`patches/rexglue-sdk-ssx-fixes.patch`, commit 15):** Default-empty hooks on
       `VulkanInstance` and `VulkanDevice` inject NGX-required instance extensions before
       `vkCreateInstance`, per-physical-device extensions before `vkCreateDevice`, and
@@ -624,9 +624,13 @@ Each milestone is independently buildable, runnable, and gated by concrete exit 
       `-DSSX_DLSS_SDK_DIR=<path>` (`SSX_HAS_DLSS`, dynamic CRT `nvsdk_ngx_d.lib`, post-build
       copy of `rel/nvngx_dlss.dll`). Selected via `--ssx_native_upscaler=auto|bilinear|dlss`
       and `--ssx_native_dlss_preset=default|j|k|l|m`; uses `MVLowRes`, LDR input (no `IsHDR`),
-      standard depth (no `DepthInverted`), unjittered MVs, resets Vulkan command-buffer
-      cached bindings across NGX calls, and falls back to bilinear on init/capability failure
-      (a failed `CreateFeature` is latched per extent pair and also turns jitter / mip bias off).
+      unjittered MVs, resets Vulkan command-buffer cached bindings across NGX calls, and falls
+      back to bilinear on init/capability failure (a failed `CreateFeature` is latched per
+      extent/polarity tuple and also turns jitter / mip bias off). Sets
+      `NVSDK_NGX_DLSS_Feature_Flags_DepthInverted` dynamically from the scene depth viewport
+      mapping (`depth_inverted`), acquiring all `VulkanDevice` queue locks around
+      `vkDeviceWaitIdle` before `NVSDK_NGX_VULKAN_ReleaseFeature` if extent or depth polarity
+      changes (forcing `InReset = 1` on recreation).
     - **Jitter & mip bias:** Halton(2,3) phase length $\max(8, \mathrm{round}(8 (S_{\text{out}}/S_{\text{in}})^2))$
       applied via `SystemConstants::ndc_offset` only during clip-enabled screen-proportional 3D
       scene draws (`c192..195` VP, `c160..163` Proj, or `c156..159` WVP); fullscreen post/FX
@@ -644,25 +648,21 @@ Each milestone is independently buildable, runnable, and gated by concrete exit 
       fallback `c164..167 * c160..163`). Uses resolved `R32_SFLOAT` scene depth when present
       (races, resolved after foliage at `#888`), falling back to the 1× scene depth RT
       (`D32_SFLOAT_S8_UINT`, `depth_only_view`, transitioned to `SHADER_READ_ONLY_OPTIMAL`)
-      for 3D menus that do not resolve depth. Triggers `reset = true` on camera/FOV/extent jumps
-      or when the scene phase was absent on the prior frame. Every 600 swaps the log reports
+      for 3D menus that do not resolve depth. Captures the scene depth-tested draws' viewport
+      Z mapping (`vp_z=[1.0, 0.0]`, `zfunc=GREATER_OR_EQUAL`, i.e., reversed-Z near=1/far=0 in
+      both 3D menus/cutscenes and races) to convert stored depth to guest clip NDC Z via
+      `depth_to_ndc` (`[-1.0, 1.0]`). Triggers `reset = true` on camera/FOV/extent jumps or
+      when the scene phase was absent on the prior frame. Every 600 swaps the log reports
       `NativeRenderer: upscaler=... upscales= upscale_failures= resets= (no_vp= no_history= cut=)
       jittered_draws=`.
-    - **Measured (RTX 4070, `race_start.txt`, transformer default preset):** 2160p native
-      ($S_{\text{in}} = S_{\text{out}}$) 53-58 fps / 17.3-18.8 ms GPU; 2160p with
-      `--ssx_native_scene_scale=2` bilinear 87-94 fps / 9.8-10.6 ms, DLSS Quality ~70 fps /
-      13.3 ms (DLSS ~2.85 ms, camera MVs ~0.05 ms); `scene_scale=1` DLSS Ultra Performance
-      ~99 fps / 9.3-9.5 ms (DLSS ~3.45 ms); 1440p `scene_scale=1` DLSS Performance ~136 fps /
-      6.2 ms (DLSS ~1.85 ms). DLSS Quality at 2160p is therefore ~1.3-1.4× faster on the GPU than
-      native, at the edge of exit criterion 2. Races reset history only at camera cuts (~20 per
-      race); `m2_checkpoints.txt` SSIM vs native 0.978-0.997 with zero failed draws/resolves.
     - **Known P1 limitations:** distant terrain drawn with its own depth mapping gets wrong
-      camera MVs; the CPU-skinned rider and other moving objects have no object MVs (P2);
-      scenes without a captured ViewProj get no temporal accumulation. With the validation
-      layer on, NGX reports `VUID-vkDestroyImage-image-01000` / `VUID-vkDestroyBuffer-buffer-00922`
-      on its own resources at process exit: `ReXApp::OnClosing` hard-exits without renderer
-      teardown, and the NGX DLL frees its resources on unload while GPU work is in flight.
-  - **P2 — Per-draw object motion vectors: Implemented (verification pending).**
+      camera MVs and the CPU-skinned rider and other moving objects have no object MVs (solved
+      in P2); scenes without a captured ViewProj get no temporal accumulation. With the
+      validation layer on, NGX reports `VUID-vkDestroyImage-image-01000` /
+      `VUID-vkDestroyBuffer-buffer-00922` on its own resources at process exit: `ReXApp::OnClosing`
+      hard-exits without renderer teardown, and the NGX DLL frees its resources on unload
+      while GPU work is in flight.
+  - **P2 — Per-draw object motion vectors [Done]:**
     Re-draws dynamic/skinned and custom-projected scene 3D draws into the existing
     `R16G16_SFLOAT` `mv_image_` right after `camera_mv` and before `Upscaler::Execute`
     (`RunObjectMotionVectorPassLocked`, `GpuTimer` region `object_mv` under `kUpscale`;
@@ -685,6 +685,38 @@ Each milestone is independently buildable, runnable, and gated by concrete exit 
     - *Telemetry & debug:* Periodic `NativeRenderer: upscaler=...` appends `obj_mv(draws=
       skinned= reproj= dropped=)`, and init-only `--ssx_native_mv_debug=1|2` (`mv_debug.comp` /
       `kMvDebugMaskFsData`) overlays Path A (cyan) / Path B (green) masks or an MV heatmap.
+    - *Measured verification (RTX 4070, `race_start.txt` & `m2_checkpoints.txt`, transformer
+      default preset):*
+      - **Perf (`--ssx_native_gpu_timing=true`):**
+        - 2160p `scene_scale=2` (Quality `2560×1440 → 3840×2160`): `object_mv=false` mean
+          72.5 fps (13.66 ms GPU, `dlss=3.18 ms`, `camera_mv=0.075 ms`) vs `object_mv=true` mean
+          73.3 fps (13.53 ms GPU, `dlss=3.14 ms`, `object_mv=0.096 ms` [`0.07–0.15 ms`],
+          `camera_mv=0.071 ms`).
+        - 2160p `scene_scale=1` (Ultra Performance `1280×720 → 3840×2160`): `object_mv=false`
+          mean 112.0 fps (8.81 ms GPU, `dlss=3.28 ms`) vs `object_mv=true` mean 110.9 fps
+          (8.90 ms GPU, `dlss=3.25 ms`, `object_mv=0.054 ms` [`0.04–0.07 ms`]).
+        - 1440p `scene_scale=1` (Performance `1280×720 → 2560×1440`, `object_mv=true`): mean
+          145.8 fps (6.26 ms GPU, `dlss=1.91 ms`, `object_mv=0.051 ms` [`0.04–0.08 ms`]).
+      - **Visual A/B & heatmap:** Fixing reversed-Z `depth_to_ndc` + `DepthInverted` turns
+        `--ssx_native_mv_debug=2` from saturated near-plane rainbow into smooth camera MVs
+        (`~0–2 px` on distant peaks/sky seamless with Path A, radial outflow near camera) and
+        restores snow ripple contrast and pine needle sharpness. Comparing `object_mv=false` vs
+        `true`: at 2160p `scene_scale=2` Quality the difference is subtle (slightly crisper
+        hair/pinstripe edges, no gross trailing ghosting in either); at 2160p `scene_scale=1`
+        Ultra Performance, `object_mv=true` clearly removes temporal smear/muddiness on the
+        rider's pinstripe pants, kneepads, and silhouette, and yields cleaner distant ridge
+        detail.
+      - **Counters, SSIM & validation:** Zero failed draws/resolves/upscales and `obj_mv
+        dropped=0` across all runs (`295,124` object-MV draws over the 1440p `scene_scale=1`
+        run); `m2_checkpoints.txt` 2160p `scene_scale=2` DLSS vs native SSIM `0.9780–0.9976`
+        across all 6 checkpoints (all PASS); Vulkan validation race
+        (`--vulkan_validation_enabled=true`, including runtime `depth_inverted=false → true`
+        feature recreation) has zero new VUIDs or threading errors during play.
+      - **Known P2 limitations (remaining for P3):** Post-tonemap LDR foliage and
+        soft/full-res particles (`z_wr=0, bl=1`) have no reactive/transparency masks (P3); solo
+        Whitehorn JT2 (`race_start.txt`) had 0 non-rider moving `z_wr=1` draws (`kRigid` /
+        multi-rider AI boarders untested on other events); scenes without a capturable ViewProj
+        (title/World Tour globe) still reset every frame.
   - **P3 — Reactive/transparency masks & polish:** Generate reactive/transparency masks for
     post-tonemap LDR foliage and soft/full-res particles (or evaluate moving upscale
     pre-particles if beneficial).

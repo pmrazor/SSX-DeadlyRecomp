@@ -239,7 +239,8 @@ class DlssUpscaler final : public Upscaler {
   bool Execute(UpscaleInputs& inputs) override;
 
  private:
-  bool EnsureFeature(VkCommandBuffer cmd, VkExtent2D in_ext, VkExtent2D out_ext);
+  bool EnsureFeature(VkCommandBuffer cmd, VkExtent2D in_ext, VkExtent2D out_ext,
+                     bool depth_inverted, bool& created_out);
   bool FallbackToBilinear(UpscaleInputs& inputs, const char* reason);
 
   const rex::ui::vulkan::VulkanDevice* vulkan_device_ = nullptr;
@@ -249,9 +250,11 @@ class DlssUpscaler final : public Upscaler {
   bool ngx_initialized_ = false;
   VkExtent2D feature_in_{0, 0};
   VkExtent2D feature_out_{0, 0};
-  // Extents of the last failed CreateFeature, so a failure is not retried every frame.
+  bool feature_depth_inverted_ = false;
+  // Extents/depth polarity of the last failed CreateFeature, so a failure is not retried every frame.
   VkExtent2D failed_in_{0, 0};
   VkExtent2D failed_out_{0, 0};
+  bool failed_depth_inverted_ = false;
   NVSDK_NGX_DLSS_Hint_Render_Preset preset_enum_ = NVSDK_NGX_DLSS_Hint_Render_Preset_Default;
   const char* preset_name_ = "default";
   BilinearUpscaler fallback_bilinear_;
@@ -365,24 +368,43 @@ void DlssUpscaler::Shutdown() {
   fallback_bilinear_.Shutdown();
   feature_in_ = {0, 0};
   feature_out_ = {0, 0};
+  feature_depth_inverted_ = false;
   failed_in_ = {0, 0};
   failed_out_ = {0, 0};
+  failed_depth_inverted_ = false;
   vk_device_wait_idle_ = nullptr;
   vulkan_device_ = nullptr;
   logged_eval_fallback_ = false;
 }
 
-bool DlssUpscaler::EnsureFeature(VkCommandBuffer cmd, VkExtent2D in_ext, VkExtent2D out_ext) {
+bool DlssUpscaler::EnsureFeature(VkCommandBuffer cmd, VkExtent2D in_ext, VkExtent2D out_ext,
+                                 bool depth_inverted, bool& created_out) {
+  created_out = false;
   if (handle_ && feature_in_.width == in_ext.width && feature_in_.height == in_ext.height &&
-      feature_out_.width == out_ext.width && feature_out_.height == out_ext.height) {
+      feature_out_.width == out_ext.width && feature_out_.height == out_ext.height &&
+      feature_depth_inverted_ == depth_inverted) {
     return true;
   }
   if (failed_in_.width == in_ext.width && failed_in_.height == in_ext.height &&
-      failed_out_.width == out_ext.width && failed_out_.height == out_ext.height) {
+      failed_out_.width == out_ext.width && failed_out_.height == out_ext.height &&
+      failed_depth_inverted_ == depth_inverted) {
     return false;
   }
   if (handle_) {
     if (vk_device_wait_idle_) {
+      size_t total_queues = 0;
+      for (const auto& family : vulkan_device_->queue_families()) {
+        total_queues += family.queues.size();
+      }
+      std::vector<rex::ui::vulkan::VulkanDevice::Queue::Acquisition> queue_locks;
+      queue_locks.reserve(total_queues);
+      for (const auto& family : vulkan_device_->queue_families()) {
+        for (const auto& q : family.queues) {
+          if (q) {
+            queue_locks.emplace_back(*q);
+          }
+        }
+      }
       vk_device_wait_idle_(vulkan_device_->device());
     }
     NVSDK_NGX_VULKAN_ReleaseFeature(handle_);
@@ -402,7 +424,9 @@ bool DlssUpscaler::EnsureFeature(VkCommandBuffer cmd, VkExtent2D in_ext, VkExten
   create_params.Feature.InTargetWidth = out_ext.width;
   create_params.Feature.InTargetHeight = out_ext.height;
   create_params.Feature.InPerfQualityValue = quality;
-  create_params.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
+  create_params.InFeatureCreateFlags =
+      NVSDK_NGX_DLSS_Feature_Flags_MVLowRes |
+      (depth_inverted ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : 0);
   create_params.InEnableOutputSubrects = false;
 
   const NVSDK_NGX_Result res = NGX_VULKAN_CREATE_DLSS_EXT1(
@@ -416,17 +440,24 @@ bool DlssUpscaler::EnsureFeature(VkCommandBuffer cmd, VkExtent2D in_ext, VkExten
     handle_ = nullptr;
     feature_in_ = {0, 0};
     feature_out_ = {0, 0};
+    feature_depth_inverted_ = false;
     failed_in_ = in_ext;
     failed_out_ = out_ext;
+    failed_depth_inverted_ = depth_inverted;
     return false;
   }
 
   failed_in_ = {0, 0};
   failed_out_ = {0, 0};
+  failed_depth_inverted_ = false;
   feature_in_ = in_ext;
   feature_out_ = out_ext;
-  REXLOG_INFO("DlssUpscaler: created feature {}x{} -> {}x{} (mode={}, preset={})", in_ext.width,
-              in_ext.height, out_ext.width, out_ext.height, mode_name, preset_name_);
+  feature_depth_inverted_ = depth_inverted;
+  created_out = true;
+  REXLOG_INFO(
+      "DlssUpscaler: created feature {}x{} -> {}x{} (mode={}, preset={}, depth_inverted={})",
+      in_ext.width, in_ext.height, out_ext.width, out_ext.height, mode_name, preset_name_,
+      depth_inverted);
   return true;
 }
 
@@ -452,7 +483,9 @@ bool DlssUpscaler::Execute(UpscaleInputs& inputs) {
     return FallbackToBilinear(inputs, "missing depth or motion vectors");
   }
 
-  if (!EnsureFeature(inputs.cmd, inputs.input_extent, inputs.output_extent)) {
+  bool feature_created = false;
+  if (!EnsureFeature(inputs.cmd, inputs.input_extent, inputs.output_extent, inputs.depth_inverted,
+                     feature_created)) {
     return fallback_bilinear_.Execute(inputs);
   }
 
@@ -528,7 +561,7 @@ bool DlssUpscaler::Execute(UpscaleInputs& inputs) {
   eval.InJitterOffsetX = inputs.jitter_x;
   eval.InJitterOffsetY = inputs.jitter_y;
   eval.InRenderSubrectDimensions = {inputs.input_extent.width, inputs.input_extent.height};
-  eval.InReset = inputs.reset ? 1 : 0;
+  eval.InReset = (inputs.reset || feature_created) ? 1 : 0;
   eval.InMVScaleX = 1.0f;
   eval.InMVScaleY = 1.0f;
   eval.InPreExposure = 1.0f;
