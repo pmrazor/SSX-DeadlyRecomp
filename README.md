@@ -140,6 +140,7 @@ extracted game folder next to it as `game`:
 |---|---|---|---|
 | `play_1x_120fps.bat` | 1280x720 | RTV | Stable 120 fps, lowest GPU load and input lag |
 | `play_qhd.bat` | 2560x1440 | ROV | Sharper, ~70–90 fps in races |
+| `play_4k_dlss.bat` | 3840x2160 (720p 3D scene) | Native Vulkan + DLSS | Ultra Performance, preset L; ~110 fps in races on an RTX 4070 (needs a DLSS build) |
 | `play_1x_120fps.sh` | 1280x720 | Vulkan | Linux / macOS (macOS runs but is slow; Linux untested) |
 
 An FPS counter is drawn in the top-left corner (`--ssx_show_fps=false` hides it).
@@ -350,12 +351,13 @@ SSX(2012, Xbox 360)를 rexglue-sdk로 정적 리컴파일한 Windows 네이티�
    성능/해상도/macOS 검증)를 완료했고, 해상도 프리셋
    (`--ssx_resolution=720p|1080p|1440p|2160p`)과 전체 해상도 3D 장면,
    셰이더/파이프라인 캐시를 지원합니다. macOS(Apple Silicon)에서도 네이티브로
-   동작하며 M1 Pro 1x 레이스에서 약 85~88fps입니다. M5(DLSS)는 P0~P2(장면/후처리
-   해상도 분리, DLSS, 지터, 카메라/객체별 모션 벡터)를 마쳤고 다음은 P3(반응형/투명도 마스크 및 마무리)입니다.
+   동작하며 M1 Pro 1x 레이스에서 약 85~88fps입니다. M5(DLSS)는 P0~P3(장면/후처리
+   해상도 분리, DLSS, 지터, 카메라/객체별 모션 벡터, 종료 시 DLSS 정리)를 마쳤습니다.
    기본값은 xenos 경로입니다.
 
 - `play_1x_120fps.bat`: 기본 해상도, 120fps 안정
 - `play_qhd.bat`: 2배 해상도(QHD), 레이스 약 70~90fps
+- `play_4k_dlss.bat`: 4K 출력 + DLSS 울트라 퍼포먼스(3D 장면 720p, 프리셋 L), RTX 4070 레이스 약 110fps (DLSS 빌드 필요)
 - `play_1x_120fps.sh`: Linux/macOS용 (Vulkan)
 
 ## License

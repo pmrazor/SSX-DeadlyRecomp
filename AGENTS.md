@@ -49,7 +49,7 @@
 | `docs/native-renderer.md` | Design document for the native Vulkan D3D9 HLE renderer (architecture, hooks, resources, milestones) |
 | `tools/` | `run_ssx_auto.ps1` (automated keyboard/scripted-input run with periodic and checkpoint screenshots), `tools/scripts/` (input scripts: `menu_tour.txt`, `m2_checkpoints.txt` menu checkpoints, `race_start.txt` menu-to-race checkpoints plus a hands-off ride), `compare_shots.ps1` (screenshot SSIM/diff comparison of two runs), `xexdump/` (XEX image dumper), `find_missing_funcs.py`, `build_datarefs.py`, `check_gotos.py`, scanner outputs (`missing*.txt`, `pruned.txt`) |
 | `patches/rexglue-sdk-ssx-fixes.patch` | SDK fixes, git-format-patch series (15 commits), apply with `git am` |
-| `scripts/` | Launchers: `play_1x_120fps.bat/.sh`, `play_qhd.bat` |
+| `scripts/` | Launchers: `play_1x_120fps.bat/.sh`, `play_qhd.bat`, `play_4k_dlss.bat` (native renderer, 4K + DLSS Ultra Performance preset L) |
 | `game/` | Extracted game files (copyrighted, gitignored) |
 | `CMakeLists.txt`, `CMakePresets.json` | Build; links `rex::shader` and SDK boilerplate from `generated/rexglue.cmake` |
 
