@@ -426,6 +426,7 @@ bool NativeRenderer::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devi
       }
     }
   }
+  upscaler_name_ = upscaler_ ? upscaler_->Name() : "none";
   if (scene_split_active_ && upscaler_ && upscaler_->WantsTemporalInputs()) {
     const double ratio = double(render_scale_) / double(scene_scale_);
     jitter_phase_count_ = std::max(8u, uint32_t(std::lround(8.0 * ratio * ratio)));
@@ -467,7 +468,7 @@ bool NativeRenderer::Initialize(const rex::ui::vulkan::VulkanDevice* vulkan_devi
     REXLOG_INFO(
         "NativeRenderer: Initialized (scale={}x, scene_scale={}x, upscaler={}, preset={}, "
         "present={}x{}, dynamic_rendering={}, shared_memory_bindings={}, ring={} x {} MiB, draws={})",
-        render_scale_, scene_scale_, upscaler_ ? upscaler_->Name() : "none",
+        render_scale_, scene_scale_, upscaler_name_,
         explicit_scale ? "explicit_scale" : res_preset,
         present_override_w_ ? present_override_w_ : 1280u * render_scale_,
         present_override_h_ ? present_override_h_ : 720u * render_scale_, draws_supported_,
@@ -1004,6 +1005,7 @@ void NativeRenderer::FlushForExit() {
   if (exit_flushed_.exchange(true)) {
     return;
   }
+  exiting_.store(true, std::memory_order_release);
   uint64_t worst_ns, slow_frames, hitch_frames;
   {
     std::lock_guard lock(gpu_mutex_);
@@ -1022,6 +1024,28 @@ void NativeRenderer::FlushForExit() {
       double(worst_ns) * 1e-6, slow_frames, hitch_frames);
   // Joins the pre-warm workers (they touch ShaderManager / PipelineCache) and saves.
   ShaderStorage::Get().Stop();
+
+  // ReXApp::OnClosing ends with std::_Exit(0), so Shutdown() does not run on a normal
+  // close. Drain the GPU and release the upscaler (NGX feature + context) now, while
+  // nothing references its resources; otherwise they are destroyed at exit while still
+  // in use (VUID-vkDestroyImage-image-01000 / VUID-vkDestroyBuffer-buffer-00922).
+  // exiting_ (set above) keeps guest threads from recording new work; a guest call that
+  // passed its entry check before that fails in BeginCommandsLocked, and the upscale
+  // path skips a null upscaler_. Other resources stay alive for Shutdown().
+  std::lock_guard lock(gpu_mutex_);
+  if (!vulkan_device_) {
+    return;
+  }
+  if (cmd_open_) {
+    SubmitLocked();
+  }
+  if (submission_tracker_) {
+    submission_tracker_->AwaitAllSubmissionsCompletion();
+  }
+  if (upscaler_) {
+    upscaler_->Shutdown();
+    upscaler_.reset();
+  }
 }
 
 void NativeRenderer::Shutdown() {
@@ -1144,7 +1168,7 @@ bool NativeRenderer::BeginCommandsLocked() {
   if (cmd_open_) {
     return true;
   }
-  if (!initialized_) {
+  if (!initialized_ || exiting_.load(std::memory_order_acquire)) {
     return false;
   }
   const auto& dfn = vulkan_device_->functions();
@@ -2237,6 +2261,22 @@ bool NativeRenderer::PresentLocked(
 }
 
 void NativeRenderer::Swap(uint8_t* base, uint32_t dev, uint32_t frontbuffer) {
+  if (exiting_.load(std::memory_order_acquire)) {
+    // FlushForExit() drained the GPU: skip presenting / recording, but still hand
+    // the guest a swap fence that is already retired so nothing waits on it.
+    std::lock_guard lock(gpu_mutex_);
+    dev = ResolveDeviceAddr(base, dev);
+    const uint32_t swap_fence = current_fence_++;
+    last_inserted_fence_ = swap_fence;
+    retired_fence_ = swap_fence;
+    pending_fences_.clear();
+    WriteGuestFenceStateLocked(base, dev);
+    if (base && IsPlausibleGuestAddr(dev)) {
+      StoreGuestU32(base, dev + 15344u, swap_fence);
+    }
+    swap_count_.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
   const uint64_t swap_enter_ns = perf_on_ ? PerfNowNs() : 0;
   AwaitPendingAsyncResources();
 
@@ -2478,7 +2518,7 @@ void NativeRenderer::Swap(uint8_t* base, uint32_t dev, uint32_t frontbuffer) {
       REXLOG_INFO(
           "NativeRenderer: upscaler={} upscales={} upscale_failures={} resets={} (no_vp={} "
           "no_history={} cut={}) jittered_draws={} obj_mv(draws={} skinned={} reproj={} dropped={})",
-          upscaler_ ? upscaler_->Name() : "none", stats_.upscales, stats_.upscale_failures,
+          upscaler_name_, stats_.upscales, stats_.upscale_failures,
           stats_.upscale_resets, stats_.upscale_resets_no_vp, stats_.upscale_resets_no_history,
           stats_.upscale_resets_cut, stats_.jittered_draws, stats_.obj_mv_draws,
           stats_.obj_mv_skinned, stats_.obj_mv_reproj, stats_.obj_mv_dropped);
@@ -2705,7 +2745,7 @@ void NativeRenderer::LogSummary() const {
       REXLOG_INFO(
           "  scene/post split: {}x -> {}x ({}) upscales={} upscale_failures={} resets={} "
           "mip_lod_bias={:.3f} obj_mv(draws={} skinned={} reproj={} dropped={})",
-          scene_scale_, render_scale_, upscaler_ ? upscaler_->Name() : "none", stats_.upscales,
+          scene_scale_, render_scale_, upscaler_name_, stats_.upscales,
           stats_.upscale_failures, stats_.upscale_resets,
           -float(scene_mip_lod_bias_q8_) * 0.125f, stats_.obj_mv_draws, stats_.obj_mv_skinned,
           stats_.obj_mv_reproj, stats_.obj_mv_dropped);

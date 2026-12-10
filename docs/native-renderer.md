@@ -717,9 +717,45 @@ Each milestone is independently buildable, runnable, and gated by concrete exit 
         Whitehorn JT2 (`race_start.txt`) had 0 non-rider moving `z_wr=1` draws (`kRigid` /
         multi-rider AI boarders untested on other events); scenes without a capturable ViewProj
         (title/World Tour globe) still reset every frame.
-  - **P3 — Reactive/transparency masks & polish:** Generate reactive/transparency masks for
-    post-tonemap LDR foliage and soft/full-res particles (or evaluate moving upscale
-    pre-particles if beneficial).
+  - **P3 — Reactive/transparency masks & polish (done):**
+    - **Exit NGX quiesce:** `ReXApp::OnClosing` (SDK) ends with `std::_Exit(0)`, so
+      `NativeRenderer::Shutdown()` never ran on a normal close and the NGX feature's images /
+      buffers were destroyed at exit while still in use (`VUID-vkDestroyImage-image-01000` ×4,
+      `VUID-vkDestroyBuffer-buffer-00922` ×2 under `--vulkan_validation_enabled=true`). Both
+      close paths in `src/ssx_app.h` (AutoRunner `before_close_` and
+      `OnWindowCloseRequested`) call `NativeRenderer::FlushForExit()` first; it now sets
+      `exiting_`, submits the open command buffer, waits for all submissions and calls
+      `upscaler_->Shutdown()` + `upscaler_.reset()` under `gpu_mutex_` (other resources are
+      left to `Shutdown()`, which stays idempotent). `DrawIndexed` / `DrawAuto` / `DrawUP` /
+      `ClearF` / `Resolve` return early once `exiting_` is set, `BeginCommandsLocked()`
+      refuses to open a command buffer (covers a guest call that passed its entry check just
+      before the flag), and `Swap` only hands the guest an already-retired swap fence. The
+      summary line keeps the upscaler name via `upscaler_name_`. No SDK change.
+    - **DLSS preset:** `default` keeps NVIDIA's per-mode Transformer presets. At 2160p
+      `scene_scale=1` on an RTX 4070 (`race_start.txt`), preset `m` measured DLSS 2.77 ms vs
+      3.29 ms for `default` (L) and 115.7 vs 108.0 fps, with slightly softer 1-px edges
+      (pinstripes, snow edges, pine needles) and no new artifacts; `k` is in between
+      (2.86 ms, 114.6 fps). The default is unchanged; `m` is documented in README Options.
+    - **Reactive / transparency mask — evaluated and deferred:** NGX 310.9.16 Transformer
+      presets ignore `pInBiasCurrentColorMask` (a half-screen probe mask produced no seam on
+      presets K/L) and `pInTransparencyMask` is reserved/unused. Only 8 scene draws would need
+      masking (the half-res particle composite + 7 full-res particles, all `z_wr=0`), and no
+      visible ghosting was found on snow spray, smoke, foliage or the helicopter at 2160p
+      `scene_scale=1`/`2`. `IsCameraCut` produced no false resets during the 63 s ride, and
+      menu frames without a ViewProj already score SSIM ≈0.998 with spatial DLSS, so neither
+      was changed.
+    - **Future reactive mask blueprint (non-DLSS upscalers):** if an upscaler that consumes
+      `UpscaleInputs::reactive_mask` is added (e.g. FSR 3 / MetalFX), use the hybrid
+      half-res-composite + deferred-redraw approach: while `IsInScenePhaseLocked()`,
+      `TryDrawLocked` captures a `PendingReactiveDraw` for draws that write no depth
+      (`depth_write=0`) and for the half-res particle composite (`27FE614A`), reusing the P2
+      `PendingObjectMvDraw` deferred-redraw pattern; before the upscale they are redrawn into a
+      persistent `R8_UNORM` image at $S_{\text{in}}$ with read-only scene depth and the same
+      Halton jitter (≤8 draws, <0.06 ms GPU, 0.9–3.5 MiB). Rejected alternatives: a full
+      deferred redraw including the 44 depth-writing foliage draws, an inline MRT1 output
+      (needs multi-attachment `PipelineKey` + an SDK translator patch and breaks pass merge),
+      and moving the upscale before particles (soft particles read scene depth, so depth would
+      have to be upsampled to $S_{\text{out}}$).
 - **Exit criteria:**
   1. At 1440p (Performance/Quality) and 2160p (Quality/Performance), image stability and
      edge detail on foliage, horizon lines, and rider silhouettes meet or exceed native

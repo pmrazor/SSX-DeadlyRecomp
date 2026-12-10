@@ -738,6 +738,9 @@ void NativeRenderer::DrawIndexed(uint8_t* base, uint32_t dev, uint32_t prim, int
   req.base_vertex = base_vertex;
   req.start = start_index;
   req.count = index_count;
+  if (exiting_.load(std::memory_order_acquire)) {
+    return;
+  }
   const uint64_t enter_ns = perf_on_ ? PerfNowNs() : 0;
   std::lock_guard lock(gpu_mutex_);
   ExecuteDrawLocked(req, enter_ns);
@@ -753,6 +756,9 @@ void NativeRenderer::DrawAuto(uint8_t* base, uint32_t dev, uint32_t prim, uint32
   req.base_vertex = int32_t(start_vertex);
   req.start = start_vertex;
   req.count = vertex_count;
+  if (exiting_.load(std::memory_order_acquire)) {
+    return;
+  }
   const uint64_t enter_ns = perf_on_ ? PerfNowNs() : 0;
   std::lock_guard lock(gpu_mutex_);
   ExecuteDrawLocked(req, enter_ns);
@@ -768,6 +774,9 @@ void NativeRenderer::DrawUP(uint8_t* base, uint32_t dev, uint32_t prim, uint32_t
   req.count = vertex_count;
   req.up_data = data_addr;
   req.up_stride = stride;
+  if (exiting_.load(std::memory_order_acquire)) {
+    return;
+  }
   const uint64_t enter_ns = perf_on_ ? PerfNowNs() : 0;
   std::lock_guard lock(gpu_mutex_);
   ExecuteDrawLocked(req, enter_ns);
@@ -3784,6 +3793,9 @@ NativeRenderer::DrawResult NativeRenderer::TryDrawLocked(const DrawRequest& req,
 
 void NativeRenderer::ClearF(uint8_t* base, uint32_t dev, uint32_t flags, uint32_t rect_addr,
                             uint32_t color_addr, float z, uint32_t stencil) {
+  if (exiting_.load(std::memory_order_acquire)) {
+    return;
+  }
   PerfScope perf_scope(perf_on_, perf_, PerfStage::kClear);
   std::lock_guard lock(gpu_mutex_);
   ++stats_.clears;
@@ -4000,6 +4012,9 @@ void NativeRenderer::Resolve(uint8_t* base, uint32_t dev, uint32_t flags, uint32
                              uint32_t dest_texture, uint32_t dest_point_addr, uint32_t level,
                              uint32_t slice, uint32_t clear_color_addr, float clear_z,
                              uint32_t clear_stencil) {
+  if (exiting_.load(std::memory_order_acquire)) {
+    return;
+  }
   PerfScope perf_scope(perf_on_, perf_, PerfStage::kResolve);
   std::lock_guard lock(gpu_mutex_);
   ++stats_.resolves;

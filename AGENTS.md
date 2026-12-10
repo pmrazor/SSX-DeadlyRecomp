@@ -385,9 +385,12 @@ Hand-fixed boundaries go to `ssx_functions.toml`. Re-run codegen afterwards.
 - The native Vulkan D3D9 HLE renderer (`--ssx_renderer=native`) has M0-M4 done: native
   menus, 3D scenes and races, resolution presets, persistent shader/pipeline cache, and
   macOS via MoltenVK (~85-88 fps at 1x on an M1 Pro).
-- M5 (DLSS on Windows/NVIDIA) has P0–P2 done: scene/post resolution split
+- M5 (DLSS on Windows/NVIDIA) has P0–P3 done: scene/post resolution split
   (`--ssx_native_scene_scale`), DLSS NGX backend (with reversed-Z `DepthInverted`
   tracking and queue-locked recreation), Halton jitter, reversed-Z camera motion vectors
-  (`depth_to_ndc`), and Path A/B per-object motion vectors (`--ssx_native_object_mv`); next
-  is P3 (reactive/transparency masks and polish), design in `docs/native-renderer.md`.
+  (`depth_to_ndc`), Path A/B per-object motion vectors (`--ssx_native_object_mv`), and the
+  P3 polish: `NativeRenderer::FlushForExit()` drains the GPU and releases NGX before the
+  SDK's `std::_Exit(0)` (guest draw/clear/resolve/swap entry points early-out on
+  `exiting_`), preset measurements, and the reactive mask evaluated and deferred (DLSS
+  Transformer presets ignore it); design in `docs/native-renderer.md`.
 - The `xenos` path remains the default renderer.

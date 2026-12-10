@@ -406,6 +406,9 @@ class NativeRenderer {
   uint32_t present_override_w_ = 0;
   uint32_t present_override_h_ = 0;
   std::unique_ptr<Upscaler> upscaler_;
+  // upscaler_->Name() (static string) cached at init so summaries still name the
+  // upscaler after FlushForExit() released it.
+  const char* upscaler_name_ = "none";
   FramePhase frame_phase_ = FramePhase::kPreScene;
   bool seen_hdr_in_frame_ = false;
   bool has_pending_scene_color_ = false;
@@ -752,6 +755,10 @@ class NativeRenderer {
   GuestCreationSnapshot perf_last_creation_{};
   GuestCreationSnapshot frame_last_creation_{};
   std::atomic<bool> exit_flushed_{false};
+  // Set by FlushForExit() before it drains the GPU and releases the upscaler (NGX).
+  // ReXApp::OnClosing ends with std::_Exit(0), so Shutdown() never runs on a normal
+  // close; guest threads keep calling in until then and must not record GPU work.
+  std::atomic<bool> exiting_{false};
   uint64_t frame_draws_ = 0;
   uint64_t frame_index_ = 0;
   // Draw-log window start (--ssx_native_draw_log_start_seconds); UINT64_MAX until reached.
